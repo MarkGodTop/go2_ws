@@ -9,6 +9,12 @@ export UNITREE_ROS2_WS="${UNITREE_ROS2_WS:-$HOME/unitree_ros2}"
 export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-0}"
 export RMW_IMPLEMENTATION="rmw_cyclonedds_cpp"
 
+# Temporarily disable nounset (-u) while sourcing ROS 2 setup scripts
+_GO2_HAD_NOUNSET=0
+case "$-" in
+  *u*) _GO2_HAD_NOUNSET=1; set +u ;;
+esac
+
 if [ -f "/opt/ros/foxy/setup.bash" ]; then
   # shellcheck disable=SC1091
   source "/opt/ros/foxy/setup.bash"
@@ -28,5 +34,10 @@ if [ -f "${GO2_WS_ROOT}/install/setup.bash" ]; then
   # shellcheck disable=SC1091
   source "${GO2_WS_ROOT}/install/setup.bash"
 fi
+
+if [ "${_GO2_HAD_NOUNSET}" -eq 1 ]; then
+  set -u
+fi
+unset _GO2_HAD_NOUNSET
 
 export CYCLONEDDS_URI="<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"${GO2_NET_IFACE}\" priority=\"default\" multicast=\"default\" /></Interfaces></General></Domain></CycloneDDS>"

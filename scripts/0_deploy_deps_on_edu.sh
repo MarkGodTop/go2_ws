@@ -55,7 +55,9 @@ if [ "${SKIP_UNITREE}" = false ]; then
       cd "${UNITREE_ROS2_WS}/cyclonedds_ws"
       colcon build --packages-select cyclonedds
       # shellcheck disable=SC1091
+      set +u
       source /opt/ros/foxy/setup.bash
+      set -u
       colcon build
     )
   else

@@ -60,7 +60,9 @@ STRAY_PATTERNS=(
   "nav2_recoveries"
   "nav2_bt_navigator"
   "nav2_lifecycle_manager"
-  "go2_startup.launch.py"
+  "/go2_core/go2_base"
+  "cloud_accumulation"
+  "pointcloud_to_laserscan_node"
 )
 
 for pat in "${STRAY_PATTERNS[@]}"; do
