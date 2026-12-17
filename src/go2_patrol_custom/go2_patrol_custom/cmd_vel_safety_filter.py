@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Velocity safety filter for Unitree Go2 EDU on ROS 2 Foxy.
+
+Features:
+1. Clamps linear/angular velocities and blocks blind reverse (min_vx >= 0.0).
+2. Enforces a watchdog timeout that zeroes /cmd_vel if Nav2 stalls.
+3. Monitors front LaserScan sector for hard obstacle stop (pedestrian safety).
+"""
+
+import math
+from typing import Optional
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+from geometry_msgs.msg import Twist
+from sensor_msgs.msg import LaserScan
+from std_msgs.msg import String
+
+
+def clamp(val: float, low: float, high: float) -> float:
+    return max(low, min(high, val))
+
+
+def normalize_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
+
+class CmdVelSafetyFilter(Node):
+    def __init__(self) -> None:
+        super().__init__('cmd_vel_safety_filter')
+
+        self.declare_parameter('cmd_vel_in', '/cmd_vel_nav')
+        self.declare_parameter('cmd_vel_out', '/cmd_vel')
+        self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('max_vx', 0.40)
+        self.declare_parameter('min_vx', 0.0)
+        self.declare_parameter('max_vy', 0.15)
+        self.declare_parameter('max_wz', 0.50)
+        self.declare_parameter('watchdog_timeout', 0.50)
+        self.declare_parameter('scan_timeout', 1.0)
+        self.declare_parameter('require_fresh_scan', True)
+        self.declare_parameter('front_stop_distance', 0.45)
+        self.declare_parameter('full_stop_distance', 0.30)
+        self.declare_parameter('front_half_angle_deg', 40.0)
+        self.declare_parameter('min_obstacle_points', 3)
+        self.declare_parameter('min_valid_range', 0.18)
+        self.declare_parameter('publish_rate_hz', 20.0)
+
+        cmd_in = self.get_parameter('cmd_vel_in').get_parameter_value().string_value
+        cmd_out = self.get_parameter('cmd_vel_out').get_parameter_value().string_value
+        scan_topic = self.get_parameter('scan_topic').get_parameter_value().string_value
+        rate_hz = float(self.get_parameter('publish_rate_hz').value)
+
+        sensor_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
+
+        self.cmd_sub = self.create_subscription(Twist, cmd_in, self._on_cmd_vel, 10)
+        self.scan_sub = self.create_subscription(LaserScan, scan_topic, self._on_scan, sensor_qos)
+        self.cmd_pub = self.create_publisher(Twist, cmd_out, 10)
+        self.status_pub = self.create_publisher(String, '/safety_filter/status', 10)
+
+        self.last_cmd: Twist = Twist()
+        self.last_cmd_time: Optional[float] = None
+        self.last_scan_time: Optional[float] = None
+        self.front_blocked: bool = False
+        self.full_blocked: bool = False
+        self.nearest_front_dist: float = float('inf')
+        self.last_status: str = ''
+
+        period = 1.0 / max(1.0, rate_hz)
+        self.timer = self.create_timer(period, self._on_timer)
+        self.get_logger().info(
+            'cmd_vel_safety_filter ready: %s -> %s (scan=%s)' % (cmd_in, cmd_out, scan_topic)
+        )
+
+    def _now_sec(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _on_cmd_vel(self, msg: Twist) -> None:
+        self.last_cmd = msg
+        self.last_cmd_time = self._now_sec()
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        self.last_scan_time = self._now_sec()
+        half_rad = math.radians(float(self.get_parameter('front_half_angle_deg').value))
+        min_valid = max(float(self.get_parameter('min_valid_range').value), msg.range_min)
+        max_valid = msg.range_max
+        front_stop = float(self.get_parameter('front_stop_distance').value)
+        full_stop = float(self.get_parameter('full_stop_distance').value)
+        min_pts = int(self.get_parameter('min_obstacle_points').value)
+
+        front_hits = 0
+        full_hits = 0
+        nearest = float('inf')
+
+        angle = msg.angle_min
+        inc = msg.angle_increment
+        for r in msg.ranges:
+            norm_a = normalize_angle(angle)
+            if abs(norm_a) <= half_rad and math.isfinite(r) and min_valid <= r <= max_valid:
+                if r < nearest:
+                    nearest = r
+                if r <= front_stop:
+                    front_hits += 1
+                if r <= full_stop:
+                    full_hits += 1
+            angle += inc
+
+        self.nearest_front_dist = nearest
+        self.front_blocked = front_hits >= min_pts
+        self.full_blocked = full_hits >= min_pts
+
+    def _publish_status(self, text: str) -> None:
+        if text != self.last_status:
+            self.last_status = text
+            out = String()
+            out.data = text
+            self.status_pub.publish(out)
+            if text != 'OK':
+                self.get_logger().warn('Safety filter state: %s' % text)
+            else:
+                self.get_logger().info('Safety filter state: OK')
+
+    def _on_timer(self) -> None:
+        now = self._now_sec()
+        wd_timeout = float(self.get_parameter('watchdog_timeout').value)
+        scan_timeout = float(self.get_parameter('scan_timeout').value)
+        req_scan = bool(self.get_parameter('require_fresh_scan').value)
+
+        max_vx = float(self.get_parameter('max_vx').value)
+        min_vx = float(self.get_parameter('min_vx').value)
+        max_vy = float(self.get_parameter('max_vy').value)
+        max_wz = float(self.get_parameter('max_wz').value)
+
+        out = Twist()
+
+        # 1. Watchdog check
+        if self.last_cmd_time is None or (now - self.last_cmd_time) > wd_timeout:
+            self.cmd_pub.publish(out)
+            self._publish_status('IDLE_WATCHDOG_ZERO')
+            return
+
+        # 2. Velocity clamp (blocks blind reverse when min_vx >= 0.0)
+        vx = clamp(float(self.last_cmd.linear.x), min_vx, max_vx)
+        vy = clamp(float(self.last_cmd.linear.y), -max_vy, max_vy)
+        wz = clamp(float(self.last_cmd.angular.z), -max_wz, max_wz)
+
+        # 3. Fresh scan guard
+        scan_stale = (self.last_scan_time is None) or ((now - self.last_scan_time) > scan_timeout)
+        if req_scan and scan_stale:
+            if vx > 0.0:
+                vx = 0.0
+            self._publish_status('SCAN_STALE_BLOCK_FORWARD')
+        elif self.full_blocked:
+            vx = 0.0
+            vy = 0.0
+            wz = 0.0
+            self._publish_status('HARD_FULL_STOP (dist=%.2fm)' % self.nearest_front_dist)
+        elif self.front_blocked and vx > 0.0:
+            vx = 0.0
+            self._publish_status('FRONT_STOP_ALLOW_TURN (dist=%.2fm)' % self.nearest_front_dist)
+        else:
+            self._publish_status('OK')
+
+        out.linear.x = vx
+        out.linear.y = vy
+        out.angular.z = wz
+        self.cmd_pub.publish(out)
+
+    def publish_zero(self) -> None:
+        self.cmd_pub.publish(Twist())
+
+
+def main(args=None) -> None:
+    rclpy.init(args=args)
+    node = CmdVelSafetyFilter()
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        node.publish_zero()
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

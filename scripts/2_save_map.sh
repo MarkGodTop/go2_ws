@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Save current /map from slam_toolbox into maps/<map_name>.{pgm,yaml}.
+# Usage: ./scripts/2_save_map.sh [map_name]
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck disable=SC1091
+source "${SCRIPT_DIR}/env_foxy_cyclonedds.sh"
+
+MAP_NAME="${1:-patrol_map}"
+MAP_DIR="${GO2_WS_ROOT}/maps"
+mkdir -p "${MAP_DIR}"
+MAP_PREFIX="${MAP_DIR}/${MAP_NAME}"
+
+echo "[INFO] Saving occupancy grid map to ${MAP_PREFIX}.{pgm,yaml} ..."
+ros2 run nav2_map_server map_saver_cli -f "${MAP_PREFIX}" --ros-args -p map_subscribe_transient_local:=true
+
+echo "[INFO] Also requesting slam_toolbox posegraph serialization (optional backup)..."
+ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph \
+  "{filename: '${MAP_PREFIX}'}" || echo "[WARN] Posegraph serialization skipped (service unavailable)."
+
+echo "[OK] Map saved:"
+ls -lh "${MAP_PREFIX}".*

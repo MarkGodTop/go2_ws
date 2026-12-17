@@ -1,0 +1,32 @@
+<!--
+  ROS 2 Foxy Nav2 Behavior Tree for Unitree Go2 EDU.
+  Removes BackUp recovery to avoid reversing into the rear LiDAR blind spot.
+  When blocked by pedestrians, prioritizes Wait -> ClearCostmap -> slow Spin.
+-->
+<root main_tree_to_execute="MainTree">
+  <BehaviorTree ID="MainTree">
+    <RecoveryNode number_of_retries="4" name="NavigateRecovery">
+      <PipelineSequence name="NavigateWithReplanning">
+        <RateController hz="1.5">
+          <RecoveryNode number_of_retries="1" name="ComputePathToPose">
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
+          </RecoveryNode>
+        </RateController>
+        <RecoveryNode number_of_retries="1" name="FollowPath">
+          <FollowPath path="{path}" controller_id="FollowPath"/>
+          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
+        </RecoveryNode>
+      </PipelineSequence>
+      <SequenceStar name="RecoveryActions">
+        <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
+        <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
+        <RoundRobin name="WaitOrSpin">
+          <Wait wait_duration="4"/>
+          <Spin spin_dist="1.2"/>
+          <Wait wait_duration="5"/>
+        </RoundRobin>
+      </SequenceStar>
+    </RecoveryNode>
+  </BehaviorTree>
+</root>

@@ -1,0 +1,30 @@
+import os
+from glob import glob
+from setuptools import setup
+
+package_name = 'go2_patrol_custom'
+
+setup(
+    name=package_name,
+    version='0.1.0',
+    packages=[package_name],
+    data_files=[
+        ('share/ament_index/resource_index/packages', ['resource/' + package_name]),
+        ('share/' + package_name, ['package.xml']),
+        (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
+        (os.path.join('share', package_name, 'config'), glob('config/*')),
+    ],
+    install_requires=['setuptools', 'PyYAML'],
+    zip_safe=True,
+    maintainer='Go2 Patrol Maintainer',
+    maintainer_email='dev@example.com',
+    description='Custom ROS 2 Foxy navigation, safety filter, and waypoint patrol for Unitree Go2 EDU',
+    license='MIT',
+    tests_require=['pytest'],
+    entry_points={
+        'console_scripts': [
+            'cmd_vel_safety_filter = go2_patrol_custom.cmd_vel_safety_filter:main',
+            'patrol_manager = go2_patrol_custom.patrol_manager:main',
+        ],
+    },
+)

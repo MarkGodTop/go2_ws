@@ -1,0 +1,9 @@
+build/
+install/
+log/
+logs/
+maps/
+src/go2_ros2_toolbox/
+__pycache__/
+*.pyc
+.DS_Store

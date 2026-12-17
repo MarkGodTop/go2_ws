@@ -1,0 +1,32 @@
+# Unitree Go2 EDU patrol waypoints (map frame, meters & radians).
+# Replace sample coordinates with actual points recorded on your saved map.
+frame_id: map
+loop: true
+retry_count: 2
+retry_wait_sec: 6.0
+goal_timeout_sec: 60.0
+
+waypoints:
+  - name: point_A_start
+    x: 0.0
+    y: 0.0
+    yaw: 0.0
+    wait_sec: 2.0
+
+  - name: point_B_corridor
+    x: 2.0
+    y: 0.0
+    yaw: 0.0
+    wait_sec: 3.0
+
+  - name: point_C_turn
+    x: 2.0
+    y: 1.5
+    yaw: 1.57
+    wait_sec: 3.0
+
+  - name: point_D_return
+    x: 0.0
+    y: 1.5
+    yaw: 3.14
+    wait_sec: 2.0
