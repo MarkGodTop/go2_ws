@@ -76,6 +76,21 @@ else
   echo "go2_ros2_toolbox already exists, skipping clone."
 fi
 
+# Idempotently throttle upstream cloud_accumulation from 50 Hz to 15 Hz to match Go2 L1 LiDAR
+CLOUD_ACC_CPP="${WS_ROOT}/src/go2_ros2_toolbox/go2_perception/src/cloud_accumulation.cpp"
+if [ -f "${CLOUD_ACC_CPP}" ]; then
+  if grep -q 'rclcpp::Rate rate(50\.0);' "${CLOUD_ACC_CPP}"; then
+    sed -i 's/rclcpp::Rate rate(50\.0);/rclcpp::Rate rate(15.0);/' "${CLOUD_ACC_CPP}"
+    echo "[PATCH] Patched cloud_accumulation.cpp publish rate: 50.0 Hz -> 15.0 Hz."
+  elif grep -q 'rclcpp::Rate rate(15\.0);' "${CLOUD_ACC_CPP}"; then
+    echo "[OK] cloud_accumulation.cpp publish rate is already 15.0 Hz."
+  else
+    echo "[WARN] Expected 'rclcpp::Rate rate(50.0);' not found in ${CLOUD_ACC_CPP}; skipping auto-patch." >&2
+  fi
+else
+  echo "[WARN] ${CLOUD_ACC_CPP} not found; skipping 15 Hz patch." >&2
+fi
+
 echo "[5/6] Building ROS 2 workspace..."
 # shellcheck disable=SC1091
 source "${WS_ROOT}/scripts/env_foxy_cyclonedds.sh"
