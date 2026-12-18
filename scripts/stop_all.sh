@@ -50,7 +50,11 @@ stop_pid_file "mapping"
 
 # 2. Clean up any stray ROS 2 nodes started by this stack
 STRAY_PATTERNS=(
-  "patrol_manager"
+  "map_assets_manager"
+  "nav_task_executor"
+  "rtk_fix_gate"
+  "navsat_transform_node"
+  "ekf_node"
   "cmd_vel_safety_filter"
   "async_slam_toolbox_node"
   "nav2_amcl"

@@ -18,7 +18,7 @@ for arg in "$@"; do
 done
 
 echo "[1/6] Ensuring workspace directories and ament_python marker..."
-mkdir -p "${WS_ROOT}/maps" "${WS_ROOT}/logs" "${WS_ROOT}/src/go2_patrol_custom/resource"
+mkdir -p "${WS_ROOT}/maps" "${WS_ROOT}/logs" "${WS_ROOT}/data" "${WS_ROOT}/src/go2_patrol_custom/resource"
 touch "${WS_ROOT}/src/go2_patrol_custom/resource/go2_patrol_custom"
 chmod +x "${WS_ROOT}"/scripts/*.sh
 
@@ -31,7 +31,9 @@ if [ "${SKIP_APT}" = false ]; then
     ros-foxy-slam-toolbox \
     ros-foxy-pcl-ros \
     ros-foxy-tf-transformations \
+    ros-foxy-robot-localization \
     python3-yaml \
+    python3-numpy \
     python3-colcon-common-extensions
 else
   echo "[2/6] Skipping apt install (--skip-apt)."

@@ -14,7 +14,7 @@ setup(
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*')),
     ],
-    install_requires=['setuptools', 'PyYAML'],
+    install_requires=['setuptools', 'PyYAML', 'numpy'],
     zip_safe=True,
     maintainer='Go2 Patrol Maintainer',
     maintainer_email='dev@example.com',
@@ -24,7 +24,9 @@ setup(
     entry_points={
         'console_scripts': [
             'cmd_vel_safety_filter = go2_patrol_custom.cmd_vel_safety_filter:main',
-            'patrol_manager = go2_patrol_custom.patrol_manager:main',
+            'map_assets_manager = go2_patrol_custom.map_assets_manager:main',
+            'nav_task_executor = go2_patrol_custom.nav_task_executor:main',
+            'rtk_fix_gate = go2_patrol_custom.rtk_fix_gate:main',
         ],
     },
 )
