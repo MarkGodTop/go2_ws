@@ -13,6 +13,7 @@ setup(
         ('share/' + package_name, ['package.xml']),
         (os.path.join('share', package_name, 'launch'), glob('launch/*.launch.py')),
         (os.path.join('share', package_name, 'config'), glob('config/*')),
+        (os.path.join('share', package_name, 'web'), glob('web/*')),
     ],
     install_requires=['setuptools', 'PyYAML', 'numpy'],
     zip_safe=True,
@@ -27,6 +28,7 @@ setup(
             'map_assets_manager = go2_patrol_custom.map_assets_manager:main',
             'nav_task_executor = go2_patrol_custom.nav_task_executor:main',
             'rtk_fix_gate = go2_patrol_custom.rtk_fix_gate:main',
+            'web_monitor_server = go2_patrol_custom.web_monitor_server:main',
         ],
     },
 )

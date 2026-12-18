@@ -45,11 +45,14 @@ stop_pid_file() {
 }
 
 # 1. Pause patrol & stop launch trees cleanly
+stop_pid_file "web_monitor"
+rm -f "${LOG_DIR}/web_monitor.port"
 stop_pid_file "patrol"
 stop_pid_file "mapping"
 
 # 2. Clean up any stray ROS 2 nodes started by this stack
 STRAY_PATTERNS=(
+  "web_monitor_server"
   "map_assets_manager"
   "nav_task_executor"
   "rtk_fix_gate"

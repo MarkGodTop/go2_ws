@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+"""Lightweight offline Web monitor & interactive control server for Go2 EDU (ROS 2 Foxy).
+
+Zero third-party web or image dependencies: uses Python 3.8 standard library
+(http.server, struct, zlib, json, threading) + numpy + standard ROS 2 Foxy messages.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import math
+import os
+import signal
+import struct
+import threading
+import time
+from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlsplit
+import zlib
+
+import numpy as np
+
+from go2_patrol_custom.geometry_utils import quaternion_to_yaw, validate_polygon
+
+try:
+    from ament_index_python.packages import get_package_share_directory
+except ImportError:
+    get_package_share_directory = None
+
+try:
+    import rclpy
+    from geometry_msgs.msg import PoseWithCovarianceStamped, Twist
+    from nav_msgs.msg import OccupancyGrid, Path
+    from rclpy.node import Node
+    from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
+    from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import String
+    from tf2_ros import Buffer, TransformException, TransformListener
+except ImportError:
+    rclpy = None
+    Node = object  # type: ignore
+
+
+_PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
+_MAX_POST_BYTES = 1024 * 1024  # 1 MB
+
+
+def _png_chunk(chunk_type: bytes, chunk_data: bytes) -> bytes:
+    crc = zlib.crc32(chunk_type)
+    crc = zlib.crc32(chunk_data, crc) & 0xFFFFFFFF
+    return struct.pack('>I', len(chunk_data)) + chunk_type + chunk_data + struct.pack('>I', crc)
+
+
+def encode_occupancy_grid_png(data: Sequence[int], width: int, height: int) -> bytes:
+    """Encode an OccupancyGrid row-major data array into a vertically flipped 8-bit grayscale PNG.
+
+    Color mapping (8-bit grayscale, color_type=0):
+      - unknown (< 0)  -> 52
+      - free (== 0)    -> 235
+      - occupied 1..100 -> clip(235 - (val * 235) // 100, 0, 235)
+
+    OccupancyGrid row 0 is at the map origin (bottom in world Y-up coordinates),
+    while PNG row 0 is at the top of the image; rows are flipped vertically before encoding.
+    """
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0:
+        raise ValueError('Map width and height must be positive integers.')
+
+    arr = np.asarray(data, dtype=np.int16)
+    if arr.size != w * h:
+        raise ValueError(
+            'OccupancyGrid data size (%d) does not match %dx%d.' % (arr.size, w, h)
+        )
+    arr = arr.reshape((h, w))
+
+    gray = np.full((h, w), 52, dtype=np.uint8)
+    gray[arr == 0] = 235
+    occ_mask = arr > 0
+    if np.any(occ_mask):
+        occ_vals = np.clip(arr[occ_mask], 1, 100)
+        gray[occ_mask] = np.clip(235 - (occ_vals * 235) // 100, 0, 235).astype(np.uint8)
+
+    # Flip vertically so row 0 of OccupancyGrid is placed at the bottom of the PNG.
+    img = gray[::-1, :]
+
+    # Prepend PNG filter byte 0x00 to each scanline.
+    scanlines = np.empty((h, w + 1), dtype=np.uint8)
+    scanlines[:, 0] = 0
+    scanlines[:, 1:] = img
+
+    compressed = zlib.compress(scanlines.tobytes(), level=1)
+    ihdr = struct.pack('>IIBBBBB', w, h, 8, 0, 0, 0, 0)
+    return (
+        _PNG_SIGNATURE
+        + _png_chunk(b'IHDR', ihdr)
+        + _png_chunk(b'IDAT', compressed)
+        + _png_chunk(b'IEND', b'')
+    )
+
+
+def _parse_finite_float(value: Any, field_name: str) -> float:
+    if isinstance(value, bool):
+        raise ValueError('%s must be a finite number, not bool.' % field_name)
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError('%s must be a finite number.' % field_name) from exc
+    if not math.isfinite(num):
+        raise ValueError('%s must be finite.' % field_name)
+    return num
+
+
+def _resolve_index_html_path() -> Optional[str]:
+    candidates: List[str] = []
+    if get_package_share_directory is not None:
+        try:
+            share_dir = get_package_share_directory('go2_patrol_custom')
+            candidates.append(os.path.join(share_dir, 'web', 'index.html'))
+        except Exception:
+            pass
+    local_fallback = os.path.normpath(
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'web', 'index.html')
+    )
+    candidates.append(local_fallback)
+    for path in candidates:
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+class WebMonitorNode(Node):
+    def __init__(self) -> None:
+        super().__init__('web_monitor_server')
+
+        self.declare_parameter('host', '0.0.0.0')
+        self.declare_parameter('port', 8765)
+        self.declare_parameter('map_topic', '/map')
+        self.declare_parameter('scan_topic', '/scan')
+        self.declare_parameter('plan_topic', '/plan')
+        self.declare_parameter('map_frame', 'map')
+        self.declare_parameter('odom_frame', 'odom')
+        self.declare_parameter('base_frame', 'base_link')
+        self.declare_parameter('max_scan_points', 360)
+        self.declare_parameter('max_trail_points', 600)
+        self.declare_parameter('trail_min_dist', 0.08)
+
+        self.host: str = str(self.get_parameter('host').value).strip() or '0.0.0.0'
+        self.port: int = int(self.get_parameter('port').value)
+        map_topic = str(self.get_parameter('map_topic').value).strip() or '/map'
+        scan_topic = str(self.get_parameter('scan_topic').value).strip() or '/scan'
+        plan_topic = str(self.get_parameter('plan_topic').value).strip() or '/plan'
+        self.map_frame: str = str(self.get_parameter('map_frame').value).strip() or 'map'
+        self.odom_frame: str = str(self.get_parameter('odom_frame').value).strip() or 'odom'
+        self.base_frame: str = str(self.get_parameter('base_frame').value).strip() or 'base_link'
+        self.max_scan_points: int = max(30, int(self.get_parameter('max_scan_points').value))
+        self.max_trail_points: int = max(10, int(self.get_parameter('max_trail_points').value))
+        self.trail_min_dist: float = max(0.01, float(self.get_parameter('trail_min_dist').value))
+
+        self._lock = threading.Lock()
+        self._map_version: int = 0
+        self._map_png_bytes: Optional[bytes] = None
+        self._map_meta: Optional[Dict[str, Any]] = None
+
+        self._pose: Dict[str, Any] = {
+            'valid': False,
+            'frame': '',
+            'x': 0.0,
+            'y': 0.0,
+            'yaw': 0.0,
+            'loc_mode': 'unknown',
+        }
+        self._robot_pose_loc_mode: Optional[str] = None
+        self._trail_frame: str = ''
+        self._trail: Deque[List[float]] = deque(maxlen=self.max_trail_points)
+
+        self._scan_times: Deque[float] = deque()
+        self._scan_points: List[List[float]] = []
+
+        self._plan_points: List[List[float]] = []
+        self._plan_stamp: float = 0.0
+
+        self._waypoints: List[Dict[str, Any]] = []
+        self._waypoints_version: int = 0
+        self._keepout_zones: List[Dict[str, Any]] = []
+        self._keepout_version: int = 0
+        self._task_status: Dict[str, Any] = {
+            'task_id': '',
+            'waypoint_name': '',
+            'state': 'IDLE',
+            'reason': 'OK',
+            'distance_remaining': 0.0,
+            'elapsed_sec': 0.0,
+        }
+        self._safety_status: str = 'UNKNOWN'
+        self._rtk_status: Dict[str, Any] = {'mode': 'DISABLED'}
+
+        latched_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.TRANSIENT_LOCAL,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
+        )
+        sensor_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5,
+        )
+        cmd_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+        )
+
+        # Subscriptions
+        self.map_sub = self.create_subscription(OccupancyGrid, map_topic, self._on_map, latched_qos)
+        self.scan_sub = self.create_subscription(LaserScan, scan_topic, self._on_scan, sensor_qos)
+        self.plan_sub = self.create_subscription(Path, plan_topic, self._on_plan, cmd_qos)
+        self.waypoints_sub = self.create_subscription(
+            String, '/waypoints/list', self._on_waypoints_list, latched_qos
+        )
+        self.keepout_sub = self.create_subscription(
+            String, '/keepout/zones', self._on_keepout_zones, latched_qos
+        )
+        self.task_status_sub = self.create_subscription(
+            String, '/nav/task_status', self._on_task_status, latched_qos
+        )
+        self.safety_status_sub = self.create_subscription(
+            String, '/safety_filter/status', self._on_safety_status, cmd_qos
+        )
+        self.rtk_status_sub = self.create_subscription(
+            String, '/rtk/status', self._on_rtk_status, latched_qos
+        )
+        self.robot_pose_sub = self.create_subscription(
+            String, '/robot/pose', self._on_robot_pose, cmd_qos
+        )
+
+        # Publishers
+        self.init_pose_json_pub = self.create_publisher(
+            String, '/localization/set_initial_pose', cmd_qos
+        )
+        self.initial_pose_pub = self.create_publisher(
+            PoseWithCovarianceStamped, '/initialpose', cmd_qos
+        )
+        self.waypoints_cmd_pub = self.create_publisher(String, '/waypoints/cmd', cmd_qos)
+        self.keepout_cmd_pub = self.create_publisher(String, '/keepout/cmd', cmd_qos)
+        self.task_cmd_pub = self.create_publisher(String, '/nav/task_cmd', cmd_qos)
+        self.cmd_vel_nav_pub = self.create_publisher(Twist, '/cmd_vel_nav', cmd_qos)
+
+        # TF2 listener & 10 Hz pose polling timer
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        self.tf_timer = self.create_timer(0.1, self._on_tf_timer)
+
+        self.index_html_path = _resolve_index_html_path()
+        self.get_logger().info(
+            'web_monitor_server ready: http://%s:%d (map=%s, scan=%s, html=%s)'
+            % (self.host, self.port, map_topic, scan_topic, self.index_html_path)
+        )
+
+    # ------------------------------------------------------------------
+    # ROS 2 callbacks
+    # ------------------------------------------------------------------
+    def _on_map(self, msg: OccupancyGrid) -> None:
+        width = int(msg.info.width)
+        height = int(msg.info.height)
+        resolution = float(msg.info.resolution)
+        if width <= 0 or height <= 0 or len(msg.data) != width * height:
+            return
+
+        try:
+            arr = np.asarray(msg.data, dtype=np.int16).reshape((height, width))
+            png_bytes = encode_occupancy_grid_png(arr, width, height)
+            free_cells = int(np.count_nonzero(arr == 0))
+            explored_area = round(free_cells * (resolution ** 2), 2)
+        except Exception as exc:
+            self.get_logger().error('Failed to encode /map PNG: %s' % exc)
+            return
+
+        q = msg.info.origin.orientation
+        origin_yaw = quaternion_to_yaw(q.x, q.y, q.z, q.w)
+        frame_id = msg.header.frame_id or self.map_frame
+
+        with self._lock:
+            self._map_version += 1
+            self._map_png_bytes = png_bytes
+            self._map_meta = {
+                'version': self._map_version,
+                'width': width,
+                'height': height,
+                'resolution': round(resolution, 6),
+                'origin_x': round(float(msg.info.origin.position.x), 4),
+                'origin_y': round(float(msg.info.origin.position.y), 4),
+                'origin_yaw': round(float(origin_yaw), 6),
+                'frame_id': frame_id,
+                'explored_area_m2': explored_area,
+            }
+
+    def _on_scan(self, msg: LaserScan) -> None:
+        now = time.monotonic()
+        ranges = np.asarray(msg.ranges, dtype=np.float64)
+        n = ranges.size
+        pts: List[List[float]] = []
+
+        if n > 0:
+            min_r = max(0.02, float(msg.range_min))
+            max_r = float(msg.range_max)
+            valid = np.isfinite(ranges) & (ranges >= min_r) & (ranges <= max_r)
+            idxs = np.nonzero(valid)[0]
+            count = idxs.size
+            if count > 0:
+                if count > self.max_scan_points:
+                    pick = np.linspace(0, count - 1, self.max_scan_points, dtype=np.int64)
+                    idxs = idxs[pick]
+                r_sel = ranges[idxs]
+                angles = float(msg.angle_min) + idxs.astype(np.float64) * float(msg.angle_increment)
+                xs = np.round(r_sel * np.cos(angles), 3)
+                ys = np.round(r_sel * np.sin(angles), 3)
+                pts = [[float(x), float(y)] for x, y in zip(xs.tolist(), ys.tolist())]
+
+        with self._lock:
+            self._scan_times.append(now)
+            cutoff = now - 2.0
+            while self._scan_times and self._scan_times[0] < cutoff:
+                self._scan_times.popleft()
+            self._scan_points = pts
+
+    def _on_plan(self, msg: Path) -> None:
+        raw_pts: List[List[float]] = []
+        for ps in msg.poses:
+            px = float(ps.pose.position.x)
+            py = float(ps.pose.position.y)
+            if math.isfinite(px) and math.isfinite(py):
+                raw_pts.append([round(px, 3), round(py, 3)])
+
+        if len(raw_pts) > 200:
+            pick = np.linspace(0, len(raw_pts) - 1, 200, dtype=np.int64)
+            down = [raw_pts[int(i)] for i in pick]
+            if down[-1] != raw_pts[-1]:
+                down[-1] = raw_pts[-1]
+            raw_pts = down
+
+        with self._lock:
+            self._plan_points = raw_pts
+            self._plan_stamp = time.monotonic()
+
+    def _on_waypoints_list(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if not isinstance(payload, dict) or not isinstance(payload.get('waypoints'), list):
+                return
+            wps = [w for w in payload['waypoints'] if isinstance(w, dict)]
+            version = int(payload.get('version', 0))
+            with self._lock:
+                self._waypoints = wps
+                self._waypoints_version = version
+        except Exception:
+            pass
+
+    def _on_keepout_zones(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if not isinstance(payload, dict) or not isinstance(payload.get('zones'), list):
+                return
+            zones = [z for z in payload['zones'] if isinstance(z, dict)]
+            version = int(payload.get('version', 0))
+            with self._lock:
+                self._keepout_zones = zones
+                self._keepout_version = version
+        except Exception:
+            pass
+
+    def _on_task_status(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if not isinstance(payload, dict):
+                return
+            state = str(payload.get('state', 'IDLE')).upper()
+            with self._lock:
+                self._task_status = payload
+                if state in ('SUCCEEDED', 'FAILED', 'CANCELED', 'IDLE'):
+                    self._plan_points = []
+        except Exception:
+            pass
+
+    def _on_safety_status(self, msg: String) -> None:
+        with self._lock:
+            self._safety_status = str(msg.data)
+
+    def _on_rtk_status(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict):
+                with self._lock:
+                    self._rtk_status = payload
+        except Exception:
+            pass
+
+    def _on_robot_pose(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict) and 'loc_mode' in payload:
+                with self._lock:
+                    self._robot_pose_loc_mode = str(payload['loc_mode'])
+        except Exception:
+            pass
+
+    def _on_tf_timer(self) -> None:
+        tf_msg = None
+        used_frame = ''
+        try:
+            tf_msg = self.tf_buffer.lookup_transform(self.map_frame, self.base_frame, Time())
+            used_frame = self.map_frame
+        except TransformException:
+            try:
+                tf_msg = self.tf_buffer.lookup_transform(self.odom_frame, self.base_frame, Time())
+                used_frame = self.odom_frame
+            except TransformException:
+                with self._lock:
+                    self._pose['valid'] = False
+                return
+
+        t = tf_msg.transform.translation
+        r = tf_msg.transform.rotation
+        x = float(t.x)
+        y = float(t.y)
+        yaw = quaternion_to_yaw(r.x, r.y, r.z, r.w)
+
+        with self._lock:
+            loc_mode = self._robot_pose_loc_mode or ('slam' if used_frame == self.map_frame else 'odom')
+            self._pose = {
+                'valid': True,
+                'frame': used_frame,
+                'x': round(x, 4),
+                'y': round(y, 4),
+                'yaw': round(yaw, 4),
+                'loc_mode': loc_mode,
+            }
+            if used_frame != self._trail_frame:
+                self._trail.clear()
+                self._trail_frame = used_frame
+            if not self._trail:
+                self._trail.append([round(x, 3), round(y, 3)])
+            else:
+                lx, ly = self._trail[-1]
+                if math.hypot(x - lx, y - ly) >= self.trail_min_dist:
+                    self._trail.append([round(x, 3), round(y, 3)])
+
+    # ------------------------------------------------------------------
+    # HTTP read/action helpers
+    # ------------------------------------------------------------------
+    def get_map_png(self) -> Optional[bytes]:
+        with self._lock:
+            return self._map_png_bytes
+
+    def get_telemetry(self) -> Dict[str, Any]:
+        now_mono = time.monotonic()
+        assets_online = self.count_subscribers('/waypoints/cmd') > 0
+        executor_online = self.count_subscribers('/nav/task_cmd') > 0
+
+        with self._lock:
+            cutoff = now_mono - 2.0
+            while self._scan_times and self._scan_times[0] < cutoff:
+                self._scan_times.popleft()
+            if len(self._scan_times) >= 2:
+                span = self._scan_times[-1] - self._scan_times[0]
+                scan_hz = round((len(self._scan_times) - 1) / max(span, 0.05), 1)
+            elif len(self._scan_times) == 1:
+                scan_hz = 0.5
+            else:
+                scan_hz = 0.0
+            scan_pts = list(self._scan_points) if self._scan_times else []
+
+            task_state = str(self._task_status.get('state', 'IDLE')).upper()
+            if (
+                self._plan_points
+                and task_state != 'RUNNING'
+                and (now_mono - self._plan_stamp) > 5.0
+            ):
+                plan_pts: List[List[float]] = []
+            else:
+                plan_pts = list(self._plan_points)
+
+            map_meta = dict(self._map_meta) if self._map_meta is not None else {
+                'version': 0,
+                'width': 0,
+                'height': 0,
+                'resolution': 0.05,
+                'origin_x': 0.0,
+                'origin_y': 0.0,
+                'origin_yaw': 0.0,
+                'frame_id': self.map_frame,
+                'explored_area_m2': 0.0,
+            }
+
+            return {
+                'server_time': round(time.time(), 3),
+                'map_meta': map_meta,
+                'pose': dict(self._pose),
+                'scan_hz': scan_hz,
+                'scan': scan_pts,
+                'trail': list(self._trail),
+                'plan': plan_pts,
+                'waypoints': list(self._waypoints),
+                'keepout_zones': list(self._keepout_zones),
+                'task_status': dict(self._task_status),
+                'safety_status': self._safety_status,
+                'rtk_status': dict(self._rtk_status),
+                'capabilities': {
+                    'assets_manager_online': assets_online,
+                    'task_executor_online': executor_online,
+                },
+            }
+
+    def clear_trail(self) -> Dict[str, Any]:
+        with self._lock:
+            self._trail.clear()
+        return {'ok': True, 'message': 'trail cleared'}
+
+    def _publish_json_str(self, publisher: Any, payload: Dict[str, Any]) -> None:
+        msg = String()
+        msg.data = json.dumps(payload, ensure_ascii=False)
+        publisher.publish(msg)
+
+    def publish_initial_pose(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        x = _parse_finite_float(data.get('x'), 'x')
+        y = _parse_finite_float(data.get('y'), 'y')
+        yaw = _parse_finite_float(data.get('yaw', 0.0), 'yaw')
+        frame_id = str(data.get('frame_id', self.map_frame)).strip() or self.map_frame
+
+        if self.count_subscribers('/localization/set_initial_pose') > 0:
+            self._publish_json_str(
+                self.init_pose_json_pub,
+                {'x': x, 'y': y, 'yaw': yaw, 'frame_id': frame_id},
+            )
+            via = '/localization/set_initial_pose'
+        else:
+            pose_msg = PoseWithCovarianceStamped()
+            pose_msg.header.stamp = self.get_clock().now().to_msg()
+            pose_msg.header.frame_id = frame_id
+            pose_msg.pose.pose.position.x = x
+            pose_msg.pose.pose.position.y = y
+            pose_msg.pose.pose.position.z = 0.0
+            pose_msg.pose.pose.orientation.x = 0.0
+            pose_msg.pose.pose.orientation.y = 0.0
+            pose_msg.pose.pose.orientation.z = math.sin(yaw * 0.5)
+            pose_msg.pose.pose.orientation.w = math.cos(yaw * 0.5)
+            cov = [0.0] * 36
+            cov[0] = 0.25
+            cov[7] = 0.25
+            cov[35] = 0.0685
+            pose_msg.pose.covariance = cov
+            self.initial_pose_pub.publish(pose_msg)
+            via = '/initialpose'
+
+        self.get_logger().info(
+            'Web set initial pose via %s: x=%.3f y=%.3f yaw=%.3f' % (via, x, y, yaw)
+        )
+        return {'ok': True, 'via': via, 'message': 'initial pose sent'}
+
+    def publish_waypoint_upsert(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(data.get('name', '')).strip()
+        if not name:
+            raise ValueError('name must be a non-empty string.')
+        x = _parse_finite_float(data.get('x'), 'x')
+        y = _parse_finite_float(data.get('y'), 'y')
+        yaw = _parse_finite_float(data.get('yaw', 0.0), 'yaw')
+        req_id = 'web_wp_%d' % int(time.time() * 1000)
+
+        self._publish_json_str(
+            self.waypoints_cmd_pub,
+            {
+                'req_id': req_id,
+                'op': 'upsert',
+                'waypoint': {'name': name, 'x': x, 'y': y, 'yaw': yaw},
+            },
+        )
+        return {'ok': True, 'req_id': req_id, 'message': 'waypoint upsert sent'}
+
+    def publish_waypoint_delete(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        name = str(data.get('name', '')).strip()
+        if not name:
+            raise ValueError('name must be a non-empty string.')
+        req_id = 'web_wp_%d' % int(time.time() * 1000)
+        self._publish_json_str(
+            self.waypoints_cmd_pub,
+            {'req_id': req_id, 'op': 'delete', 'name': name},
+        )
+        return {'ok': True, 'req_id': req_id, 'message': 'waypoint delete sent'}
+
+    def publish_keepout_upsert(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        zone_id = str(data.get('id', '')).strip()
+        if not zone_id:
+            zone_id = 'z_%d' % int(time.time() * 1000)
+        name = str(data.get('name', zone_id)).strip() or zone_id
+        points = validate_polygon(data.get('points'))
+        req_id = 'web_ko_%d' % int(time.time() * 1000)
+
+        self._publish_json_str(
+            self.keepout_cmd_pub,
+            {
+                'req_id': req_id,
+                'op': 'upsert',
+                'zone': {'id': zone_id, 'name': name, 'points': points},
+            },
+        )
+        return {'ok': True, 'req_id': req_id, 'id': zone_id, 'message': 'keepout upsert sent'}
+
+    def publish_keepout_delete(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        zone_id = str(data.get('id', '')).strip()
+        if not zone_id:
+            raise ValueError('id must be a non-empty string.')
+        req_id = 'web_ko_%d' % int(time.time() * 1000)
+        self._publish_json_str(
+            self.keepout_cmd_pub,
+            {'req_id': req_id, 'op': 'delete', 'id': zone_id},
+        )
+        return {'ok': True, 'req_id': req_id, 'message': 'keepout delete sent'}
+
+    def publish_keepout_clear(self) -> Dict[str, Any]:
+        req_id = 'web_ko_%d' % int(time.time() * 1000)
+        self._publish_json_str(self.keepout_cmd_pub, {'req_id': req_id, 'op': 'clear'})
+        return {'ok': True, 'req_id': req_id, 'message': 'keepout clear sent'}
+
+    def publish_nav_goto(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        waypoint_name = str(data.get('waypoint_name', '')).strip()
+        if not waypoint_name:
+            raise ValueError('waypoint_name must be a non-empty string.')
+        task_id = str(data.get('task_id', '')).strip() or ('web_%d' % int(time.time() * 1000))
+        timeout_sec = _parse_finite_float(data.get('timeout_sec', 60.0), 'timeout_sec')
+        if timeout_sec <= 0.0:
+            raise ValueError('timeout_sec must be > 0.')
+
+        self._publish_json_str(
+            self.task_cmd_pub,
+            {
+                'cmd': 'goto',
+                'task_id': task_id,
+                'waypoint_name': waypoint_name,
+                'timeout_sec': timeout_sec,
+            },
+        )
+        return {'ok': True, 'task_id': task_id, 'message': 'goto dispatched'}
+
+    def publish_nav_cancel(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        task_id = str(data.get('task_id', '')).strip()
+        payload: Dict[str, Any] = {'cmd': 'cancel'}
+        if task_id:
+            payload['task_id'] = task_id
+        self._publish_json_str(self.task_cmd_pub, payload)
+        return {'ok': True, 'message': 'cancel sent'}
+
+    def publish_nav_stop(self) -> Dict[str, Any]:
+        self._publish_json_str(self.task_cmd_pub, {'cmd': 'stop'})
+        self.cmd_vel_nav_pub.publish(Twist())
+        self.get_logger().warn('Web emergency STOP triggered: sent stop + zero /cmd_vel_nav.')
+        return {'ok': True, 'message': 'emergency stop sent'}
+
+
+class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+
+def _make_handler(node: WebMonitorNode):
+    class WebMonitorHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            # Suppress noisy 5 Hz polling access logs.
+            return
+
+        def _send_bytes(self, code: int, content_type: str, body: bytes) -> None:
+            self.send_response(code)
+            self.send_header('Content-Type', content_type)
+            self.send_header('Content-Length', str(len(body)))
+            self.send_header('Cache-Control', 'no-store')
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _send_json(self, code: int, payload: Dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+            self._send_bytes(code, 'application/json; charset=utf-8', body)
+
+        def _read_json_body(self, allow_empty: bool = False) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+            raw_len = self.headers.get('Content-Length')
+            if raw_len is None:
+                return ({}, None) if allow_empty else (None, 'Missing Content-Length header.')
+            try:
+                length = int(raw_len)
+            except ValueError:
+                return None, 'Invalid Content-Length header.'
+            if length < 0 or length > _MAX_POST_BYTES:
+                return None, 'Request body exceeds 1 MB limit.'
+            if length == 0:
+                return ({}, None) if allow_empty else (None, 'Empty JSON body.')
+
+            raw = self.rfile.read(length)
+            try:
+                parsed = json.loads(raw.decode('utf-8'))
+            except Exception as exc:
+                return None, 'Invalid JSON body: %s' % exc
+            if not isinstance(parsed, dict):
+                return None, 'JSON body must be an object.'
+            return parsed, None
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path
+
+            if path == '/' or path == '/index.html':
+                html_path = node.index_html_path or _resolve_index_html_path()
+                if not html_path or not os.path.isfile(html_path):
+                    self._send_json(404, {'ok': False, 'message': 'web/index.html not found'})
+                    return
+                try:
+                    with open(html_path, 'rb') as f:
+                        content = f.read()
+                    self._send_bytes(200, 'text/html; charset=utf-8', content)
+                except OSError as exc:
+                    self._send_json(500, {'ok': False, 'message': str(exc)})
+                return
+
+            if path == '/api/map.png':
+                png = node.get_map_png()
+                if not png:
+                    self.send_response(204)
+                    self.send_header('Cache-Control', 'no-store')
+                    self.end_headers()
+                    return
+                self._send_bytes(200, 'image/png', png)
+                return
+
+            if path == '/api/telemetry':
+                self._send_json(200, node.get_telemetry())
+                return
+
+            self._send_json(404, {'ok': False, 'message': 'Not found: %s' % path})
+
+        def do_POST(self) -> None:
+            path = urlsplit(self.path).path
+            allow_empty = path in (
+                '/api/trail/clear',
+                '/api/keepout/clear',
+                '/api/nav/cancel',
+                '/api/nav/stop',
+            )
+            data, err = self._read_json_body(allow_empty=allow_empty)
+            if err is not None or data is None:
+                self._send_json(400, {'ok': False, 'message': err or 'Bad request'})
+                return
+
+            try:
+                if path == '/api/trail/clear':
+                    res = node.clear_trail()
+                elif path == '/api/initial_pose':
+                    res = node.publish_initial_pose(data)
+                elif path == '/api/waypoints/upsert':
+                    res = node.publish_waypoint_upsert(data)
+                elif path == '/api/waypoints/delete':
+                    res = node.publish_waypoint_delete(data)
+                elif path == '/api/keepout/upsert':
+                    res = node.publish_keepout_upsert(data)
+                elif path == '/api/keepout/delete':
+                    res = node.publish_keepout_delete(data)
+                elif path == '/api/keepout/clear':
+                    res = node.publish_keepout_clear()
+                elif path == '/api/nav/goto':
+                    res = node.publish_nav_goto(data)
+                elif path == '/api/nav/cancel':
+                    res = node.publish_nav_cancel(data)
+                elif path == '/api/nav/stop':
+                    res = node.publish_nav_stop()
+                else:
+                    self._send_json(404, {'ok': False, 'message': 'Not found: %s' % path})
+                    return
+                self._send_json(200, res)
+            except ValueError as exc:
+                self._send_json(400, {'ok': False, 'message': str(exc)})
+            except Exception as exc:
+                node.get_logger().error('POST %s error: %s' % (path, exc))
+                self._send_json(500, {'ok': False, 'message': str(exc)})
+
+    return WebMonitorHandler
+
+
+def main(args=None) -> None:
+    if rclpy is None:
+        raise RuntimeError('rclpy is required to run web_monitor_server.')
+
+    rclpy.init(args=args)
+    node = WebMonitorNode()
+    httpd = _ReusableThreadingHTTPServer((node.host, node.port), _make_handler(node))
+
+    http_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    http_thread.start()
+    node.get_logger().info('HTTP server listening on http://%s:%d' % (node.host, node.port))
+
+    def _on_sigterm(_signum: int, _frame: Any) -> None:
+        raise KeyboardInterrupt()
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            httpd.shutdown()
+            httpd.server_close()
+        except Exception:
+            pass
+        node.destroy_node()
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()

@@ -24,18 +24,22 @@
 │       ├── launch/
 │       │   ├── mapping.launch.py                 # 纯建图入口
 │       │   └── patrol_nav.launch.py              # 定位(AMCL/RTK) + Nav2 + 安全层 + 地图资产 + 单点执行入口
+│       ├── web/
+│       │   └── index.html                        # 零外部依赖的单文件离线 Web 监控与交互控制台
 │       └── go2_patrol_custom/
 │           ├── cmd_vel_safety_filter.py          # 速度限幅 + 看门狗 + 前向点云急停
 │           ├── geometry_utils.py                 # 纯 Python/NumPy 多边形校验、点包含与栅格化
 │           ├── map_assets_manager.py             # 点位库/禁行区持久化热更新、/map_nav、/keepout/mask、/robot/pose
 │           ├── nav_task_executor.py              # 上位机单点任务状态机（NavigateToPose）
-│           └── rtk_fix_gate.py                   # 单天线 RTK 质量门控与 /rtk/status 状态发布
+│           ├── rtk_fix_gate.py                   # 单天线 RTK 质量门控与 /rtk/status 状态发布
+│           └── web_monitor_server.py             # 轻量 Web 后端（零依赖 PNG 编码 + 遥测/控制 HTTP API）
 ├── scripts/
 │   ├── env_foxy_cyclonedds.sh                    # ROS 2 Foxy + unitree_ros2 CycloneDDS 0.10.x（eth0）
 │   ├── 0_deploy_deps_on_edu.sh                   # Go2 EDU 拓展坞一键装依赖、编 unitree_ros2 与工作空间
 │   ├── 1_start_mapping.sh                        # 后台静默启动建图
 │   ├── 2_save_map.sh                             # 保存 maps/<name>.{pgm,yaml} 与 posegraph
 │   ├── 3_start_patrol.sh                         # 后台静默启动定位 + Nav2 + 地图资产 + 单点执行栈
+│   ├── 4_start_web_monitor.sh                    # 独立按需启停离线 Web 监控与交互控制台
 │   └── stop_all.sh                               # 清理后台进程并下发零速停机
 ├── data/                                         # 实机持久化点位库与禁行区目录（*.json 不入库）
 ├── maps/                                         # 建图输出目录（上机后自动创建）
@@ -169,6 +173,41 @@ ros2 topic echo /rtk/status
 ```bash
 ./scripts/stop_all.sh
 ```
+
+---
+
+## Web 监控与交互控制台
+
+提供零外部依赖、离线内网直连的轻量 Web 控制台（后端 `web_monitor_server`，前端单文件 `web/index.html`），独立按需启停，**不影响正在运行的建图或导航进程**。
+
+### 独立启停命令
+
+```bash
+# 后台启动（默认端口 8765，启动后自动打印可访问的 Wi-Fi IP 地址）
+./scripts/4_start_web_monitor.sh
+
+# 指定自定义端口启动
+./scripts/4_start_web_monitor.sh 9000
+# 或 ./scripts/4_start_web_monitor.sh start 9000
+
+# 查看运行状态与访问地址
+./scripts/4_start_web_monitor.sh status
+
+# 仅停止 Web 监控服务（不中断建图/导航栈）
+./scripts/4_start_web_monitor.sh stop
+```
+
+在同局域网 PC / 平板浏览器中打开 `http://<EDU_WIFI_IP>:8765` 即可使用（执行 `./scripts/stop_all.sh` 时也会一并停止 Web 监控）。
+
+### 双模式监控与交互功能
+
+* **建图模式（配合 `1_start_mapping.sh`）**：实时显示增长中的 `/map`（按版本增量以纯 Python/NumPy 编码为 PNG，支持 `940×1373` 以上大地图流畅缩放）、机器狗 `0.76m × 0.40m` 真实脚印与朝向、历史行走轨迹尾迹、已探明自由面积（m²）及红色 `/scan` 点云。
+* **导航模式（配合 `3_start_patrol.sh`）**：额外叠加 `/waypoints/list`、`/keepout/zones`、`/plan` 全局路径以及 `/nav/task_status`、`/safety_filter/status`、`/rtk/status` 状态。
+* **图上交互能力**：
+  * **标定初始位姿**：切换至 `标定初始位姿` 模式，按住确定位置并拖动箭头定朝向，松手发布 `/localization/set_initial_pose`（未运行 `map_assets_manager` 时自动回退直发 `/initialpose`）。
+  * **点位管理**：支持图上拖拽 `添加点位` 或侧边栏一键 `以当前位姿存点`，支持删除点位（自动经 `/waypoints/cmd` 落盘 `data/waypoints.json`）。
+  * **硬禁行区绘制**：切换至 `绘制禁行区` 模式多点绘制闭合多边形（支持撤销顶点、保存生效、侧边栏悬停高亮、单条删除与二次确认清空），经 `/keepout/cmd` 热更新并持久化。
+  * **单点派发与常驻急停**：侧边栏一键 `前往 (Goto)`（可配置超时）与运行中 `取消任务 (Cancel)`；右上角常驻红色 **`急停 STOP`** 按钮，立即下发 `stop` 并向 `/cmd_vel_nav` 发布零速度兜底。
 
 ---
 

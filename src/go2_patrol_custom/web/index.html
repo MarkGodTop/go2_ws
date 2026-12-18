@@ -1,0 +1,1695 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Go2 EDU 导航监控与交互控制台</title>
+  <style>
+    :root {
+      --bg-app: #0f172a;
+      --bg-panel: #1e293b;
+      --bg-card: #273549;
+      --bg-hover: #334155;
+      --border: #3b4b63;
+      --text-main: #f1f5f9;
+      --text-muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --orange: #f59e0b;
+      --red: #ef4444;
+      --red-dark: #dc2626;
+      --yellow: #facc15;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 13px;
+      user-select: none;
+    }
+
+    .app-shell {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+    }
+
+    /* Top Status Bar */
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 12px;
+      background: var(--bg-panel);
+      border-bottom: 1px solid var(--border);
+      min-height: 50px;
+      flex-wrap: wrap;
+      z-index: 20;
+    }
+
+    .topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-weight: 700;
+      font-size: 14px;
+      padding-right: 6px;
+      border-right: 1px solid var(--border);
+    }
+
+    .conn-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 50%;
+      background: var(--red);
+      box-shadow: 0 0 6px rgba(239, 68, 68, 0.8);
+      flex-shrink: 0;
+    }
+
+    .conn-dot.online {
+      background: var(--green);
+      box-shadow: 0 0 6px rgba(34, 197, 94, 0.8);
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 3px 8px;
+      border-radius: 5px;
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+
+    .badge.ok {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.5);
+      color: #86efac;
+    }
+
+    .badge.warn {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+    }
+
+    .badge.err {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.6);
+      color: #fca5a5;
+    }
+
+    .badge.info {
+      background: rgba(56, 189, 248, 0.16);
+      border-color: rgba(56, 189, 248, 0.5);
+      color: #7dd3fc;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+
+    .btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      padding: 5px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg-card);
+      color: var(--text-main);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, opacity 0.12s;
+      white-space: nowrap;
+    }
+
+    .btn:hover:not(:disabled) {
+      background: var(--bg-hover);
+      border-color: #64748b;
+    }
+
+    .btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .btn.primary {
+      background: #0284c7;
+      border-color: #38bdf8;
+      color: #ffffff;
+    }
+
+    .btn.primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+
+    .btn.success {
+      background: #15803d;
+      border-color: #22c55e;
+      color: #ffffff;
+    }
+
+    .btn.success:hover:not(:disabled) {
+      background: #166534;
+    }
+
+    .btn.danger {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.6);
+      color: #fca5a5;
+    }
+
+    .btn.danger:hover:not(:disabled) {
+      background: rgba(239, 68, 68, 0.35);
+    }
+
+    .btn.active {
+      background: #0284c7;
+      border-color: #7dd3fc;
+      color: #ffffff;
+      font-weight: 600;
+    }
+
+    .btn-estop {
+      background: var(--red-dark);
+      border: 2px solid #fca5a5;
+      color: #ffffff;
+      font-weight: 800;
+      font-size: 14px;
+      padding: 7px 16px;
+      border-radius: 7px;
+      letter-spacing: 0.5px;
+      box-shadow: 0 0 12px rgba(239, 68, 68, 0.5);
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+
+    .btn-estop:hover {
+      background: #b91c1c;
+    }
+
+    .btn-estop:active {
+      transform: scale(0.97);
+    }
+
+    /* Main Workspace */
+    .workspace {
+      flex: 1;
+      display: flex;
+      min-height: 0;
+      position: relative;
+    }
+
+    /* Collapsible Left Sidebar */
+    .sidebar {
+      width: 320px;
+      max-width: 85vw;
+      background: var(--bg-panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      transition: width 0.18s ease;
+      z-index: 10;
+    }
+
+    .sidebar.collapsed {
+      width: 0;
+      border-right: none;
+      overflow: hidden;
+    }
+
+    .sidebar-scroll {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .panel-section {
+      background: rgba(15, 23, 42, 0.45);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-weight: 700;
+      font-size: 13px;
+      color: var(--text-main);
+    }
+
+    .hint-box {
+      padding: 7px 9px;
+      border-radius: 6px;
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .task-card {
+      padding: 8px 10px;
+      border-radius: 7px;
+      background: rgba(56, 189, 248, 0.14);
+      border: 1px solid rgba(56, 189, 248, 0.5);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .row-controls {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .input-sm {
+      width: 68px;
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-size: 12px;
+    }
+
+    .asset-list {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 270px;
+      overflow-y: auto;
+    }
+
+    .asset-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: var(--bg-card);
+      border: 1px solid transparent;
+    }
+
+    .asset-item:hover {
+      border-color: var(--accent);
+      background: var(--bg-hover);
+    }
+
+    .asset-info {
+      min-width: 0;
+      flex: 1;
+    }
+
+    .asset-name {
+      font-weight: 600;
+      color: var(--text-main);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .asset-meta {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin-top: 2px;
+    }
+
+    .asset-actions {
+      display: flex;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+
+    .empty-tip {
+      color: var(--text-muted);
+      font-size: 12px;
+      text-align: center;
+      padding: 10px 4px;
+    }
+
+    .dimmed {
+      opacity: 0.55;
+    }
+
+    /* Map Canvas Stage */
+    .stage {
+      flex: 1;
+      position: relative;
+      overflow: hidden;
+      background: #141c2b;
+      min-width: 0;
+    }
+
+    #mapCanvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+      cursor: grab;
+    }
+
+    #mapCanvas.mode-interactive {
+      cursor: crosshair;
+    }
+
+    #mapCanvas.dragging {
+      cursor: grabbing;
+    }
+
+    /* Floating Toolbar */
+    .floating-toolbar {
+      position: absolute;
+      top: 10px;
+      left: 10px;
+      right: 10px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      pointer-events: none;
+      z-index: 15;
+    }
+
+    .tool-group {
+      pointer-events: auto;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      padding: 5px 7px;
+      border-radius: 8px;
+      background: rgba(30, 41, 59, 0.92);
+      border: 1px solid var(--border);
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+      flex-wrap: wrap;
+    }
+
+    .layer-check {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      font-size: 12px;
+      color: var(--text-main);
+      cursor: pointer;
+      padding: 2px 4px;
+    }
+
+    .draw-subbar {
+      position: absolute;
+      top: 58px;
+      left: 10px;
+      display: none;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      background: rgba(127, 29, 29, 0.92);
+      border: 1px solid #f87171;
+      color: #fee2e2;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.4);
+      z-index: 16;
+      flex-wrap: wrap;
+    }
+
+    .draw-subbar.visible {
+      display: inline-flex;
+    }
+
+    /* Bottom Telemetry & Toast Bar */
+    .bottombar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 5px 12px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      font-size: 12px;
+      min-height: 32px;
+      flex-wrap: wrap;
+    }
+
+    .coords-group {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      color: var(--text-muted);
+      flex-wrap: wrap;
+    }
+
+    .toast {
+      padding: 3px 10px;
+      border-radius: 5px;
+      font-weight: 500;
+      opacity: 0;
+      transition: opacity 0.2s;
+    }
+
+    .toast.show {
+      opacity: 1;
+    }
+
+    .toast.ok {
+      background: rgba(34, 197, 94, 0.2);
+      border: 1px solid rgba(34, 197, 94, 0.6);
+      color: #86efac;
+    }
+
+    .toast.err {
+      background: rgba(239, 68, 68, 0.22);
+      border: 1px solid rgba(239, 68, 68, 0.65);
+      color: #fca5a5;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Status Bar -->
+    <header class="topbar">
+      <div class="topbar-left">
+        <button id="btnToggleSidebar" class="btn" title="折叠/展开侧边栏">☰ 面板</button>
+        <div class="brand">
+          <span id="connDot" class="conn-dot"></span>
+          <span>Go2 EDU 控制台</span>
+        </div>
+        <span id="badgeMode" class="badge info">连接中...</span>
+        <span id="badgeFrame" class="badge">TF: --</span>
+        <span id="badgePose" class="badge mono">X: 0.00 Y: 0.00 Yaw: 0.00 (0°)</span>
+        <span id="badgeScan" class="badge mono">Scan: 0.0 Hz</span>
+        <span id="badgeArea" class="badge mono">面积: 0.0 m²</span>
+        <span id="badgeTask" class="badge">任务: IDLE</span>
+        <span id="badgeSafety" class="badge">安全: --</span>
+        <span id="badgeRtk" class="badge">RTK: DISABLED</span>
+      </div>
+      <button id="btnEstop" class="btn-estop" title="立即取消导航并下发零速度">急停 STOP</button>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Collapsible Sidebar -->
+      <aside id="sidebar" class="sidebar">
+        <div class="sidebar-scroll">
+          <!-- Active Task Banner -->
+          <div id="activeTaskCard" class="task-card" style="display:none;">
+            <div class="section-header">
+              <span>当前执行任务</span>
+              <button id="btnCancelTask" class="btn danger">取消任务 (Cancel)</button>
+            </div>
+            <div id="activeTaskText" class="mono" style="font-size:12px;color:#e0f2fe;"></div>
+          </div>
+
+          <!-- Waypoints Management -->
+          <section id="sectionWaypoints" class="panel-section">
+            <div class="section-header">
+              <span>点位库管理 (<span id="wpCount">0</span>)</span>
+              <button id="btnSaveCurrentPose" class="btn primary">以当前位姿存点</button>
+            </div>
+            <div id="assetsOfflineHint" class="hint-box" style="display:none;">
+              当前为建图模式（未检测到 map_assets_manager），启动导航栈后可用。
+            </div>
+            <div class="row-controls">
+              <label for="inputTimeout" style="color:var(--text-muted);">单点超时 (s):</label>
+              <input id="inputTimeout" class="input-sm mono" type="number" min="5" max="600" step="5" value="60" />
+            </div>
+            <div id="waypointList" class="asset-list">
+              <div class="empty-tip">暂无点位，可在地图上“添加点位”或点击“以当前位姿存点”。</div>
+            </div>
+          </section>
+
+          <!-- Keepout Zones Management -->
+          <section id="sectionKeepout" class="panel-section">
+            <div class="section-header">
+              <span>硬禁行区 (<span id="koCount">0</span>)</span>
+              <button id="btnClearKeepout" class="btn danger">清空全部</button>
+            </div>
+            <div id="keepoutList" class="asset-list">
+              <div class="empty-tip">暂无禁行区，切换工具条“绘制禁行区”在地图上多点绘制。</div>
+            </div>
+          </section>
+        </div>
+      </aside>
+
+      <!-- Canvas Map Stage -->
+      <main class="stage">
+        <canvas id="mapCanvas"></canvas>
+
+        <!-- Floating Canvas Toolbar -->
+        <div class="floating-toolbar">
+          <div class="tool-group" role="group" aria-label="交互模式">
+            <button class="btn mode-btn active" data-mode="view">浏览</button>
+            <button class="btn mode-btn" data-mode="init_pose">标定初始位姿</button>
+            <button class="btn mode-btn" data-mode="add_wp">添加点位</button>
+            <button class="btn mode-btn" data-mode="draw_zone">绘制禁行区</button>
+          </div>
+
+          <div class="tool-group">
+            <button id="btnResetView" class="btn" title="快捷键 R">居中复位 (R)</button>
+            <button id="btnFollowRobot" class="btn">跟随狗: 关</button>
+            <button id="btnClearTrail" class="btn">清空轨迹</button>
+          </div>
+
+          <div class="tool-group">
+            <label class="layer-check"><input type="checkbox" id="chkScan" checked />激光</label>
+            <label class="layer-check"><input type="checkbox" id="chkTrail" checked />轨迹</label>
+            <label class="layer-check"><input type="checkbox" id="chkPlan" checked />路径</label>
+            <label class="layer-check"><input type="checkbox" id="chkKeepout" checked />禁行区</label>
+            <label class="layer-check"><input type="checkbox" id="chkWaypoints" checked />点位</label>
+            <label class="layer-check"><input type="checkbox" id="chkGrid" checked />网格</label>
+          </div>
+        </div>
+
+        <!-- Polygon Drawing Subbar -->
+        <div id="drawSubbar" class="draw-subbar">
+          <span id="drawStatusText">绘制禁行区：左键依次点选顶点（已选 0 点，至少 3 点）</span>
+          <button id="btnUndoVertex" class="btn">撤销一点</button>
+          <button id="btnSaveZone" class="btn success">保存闭合</button>
+          <button id="btnCancelDraw" class="btn">取消 (Esc)</button>
+        </div>
+      </main>
+    </div>
+
+    <!-- Bottom Coordinate & Toast Bar -->
+    <footer class="bottombar">
+      <div class="coords-group mono">
+        <span id="hoverCoords">鼠标: (0.00, 0.00)</span>
+        <span id="clickedCoords">点击: --</span>
+      </div>
+      <div id="toastBox" class="toast"></div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      'use strict';
+
+      const canvas = document.getElementById('mapCanvas');
+      const ctx = canvas.getContext('2d');
+
+      // UI references
+      const connDot = document.getElementById('connDot');
+      const badgeMode = document.getElementById('badgeMode');
+      const badgeFrame = document.getElementById('badgeFrame');
+      const badgePose = document.getElementById('badgePose');
+      const badgeScan = document.getElementById('badgeScan');
+      const badgeArea = document.getElementById('badgeArea');
+      const badgeTask = document.getElementById('badgeTask');
+      const badgeSafety = document.getElementById('badgeSafety');
+      const badgeRtk = document.getElementById('badgeRtk');
+
+      const sidebar = document.getElementById('sidebar');
+      const activeTaskCard = document.getElementById('activeTaskCard');
+      const activeTaskText = document.getElementById('activeTaskText');
+      const sectionWaypoints = document.getElementById('sectionWaypoints');
+      const sectionKeepout = document.getElementById('sectionKeepout');
+      const assetsOfflineHint = document.getElementById('assetsOfflineHint');
+      const wpCountEl = document.getElementById('wpCount');
+      const koCountEl = document.getElementById('koCount');
+      const waypointListEl = document.getElementById('waypointList');
+      const keepoutListEl = document.getElementById('keepoutList');
+      const inputTimeout = document.getElementById('inputTimeout');
+
+      const drawSubbar = document.getElementById('drawSubbar');
+      const drawStatusText = document.getElementById('drawStatusText');
+      const hoverCoordsEl = document.getElementById('hoverCoords');
+      const clickedCoordsEl = document.getElementById('clickedCoords');
+      const toastBox = document.getElementById('toastBox');
+
+      const btnFollowRobot = document.getElementById('btnFollowRobot');
+      const btnSaveCurrentPose = document.getElementById('btnSaveCurrentPose');
+      const btnClearKeepout = document.getElementById('btnClearKeepout');
+
+      const layerChecks = {
+        scan: document.getElementById('chkScan'),
+        trail: document.getElementById('chkTrail'),
+        plan: document.getElementById('chkPlan'),
+        keepout: document.getElementById('chkKeepout'),
+        waypoints: document.getElementById('chkWaypoints'),
+        grid: document.getElementById('chkGrid'),
+      };
+
+      // Application state
+      let scale = 40.0; // pixels per meter
+      let panX = 0.0;
+      let panY = 0.0;
+      let hasAutoFitted = false;
+      let followRobot = false;
+
+      let mode = 'view'; // view | init_pose | add_wp | draw_zone
+      let isOnline = false;
+      let telemetry = null;
+      let mapImg = null;
+      let loadedMapVersion = 0;
+      let loadingMapVersion = 0;
+
+      // Pointer & drawing state
+      let isPanning = false;
+      let panStartSx = 0;
+      let panStartSy = 0;
+      let panOriginX = 0;
+      let panOriginY = 0;
+      let pointerMoved = false;
+
+      let dragPoseStart = null; // {wx, wy}
+      let dragPoseEnd = null;   // {wx, wy}
+      let draftZonePoints = []; // [[wx, wy], ...]
+      let hoverWorld = null;    // {wx, wy}
+      let hoveredZoneId = null;
+
+      let lastWpSig = '';
+      let lastKoSig = '';
+      let toastTimer = null;
+
+      // Exact coordinate transforms (Section 2.1)
+      function worldToScreen(wx, wy) {
+        return [
+          canvas.width * 0.5 + panX + wx * scale,
+          canvas.height * 0.5 + panY - wy * scale,
+        ];
+      }
+
+      function screenToWorld(sx, sy) {
+        return [
+          (sx - canvas.width * 0.5 - panX) / scale,
+          (canvas.height * 0.5 + panY - sy) / scale,
+        ];
+      }
+
+      function showToast(msg, ok) {
+        toastBox.textContent = msg;
+        toastBox.className = 'toast show ' + (ok ? 'ok' : 'err');
+        if (toastTimer) {
+          clearTimeout(toastTimer);
+        }
+        toastTimer = setTimeout(function () {
+          toastBox.classList.remove('show');
+        }, 3600);
+      }
+
+      async function apiPost(url, payload) {
+        try {
+          const resp = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+            cache: 'no-store',
+          });
+          let data = {};
+          try {
+            data = await resp.json();
+          } catch (_e) {
+            data = { ok: false, message: 'HTTP ' + resp.status };
+          }
+          if (!resp.ok || data.ok === false) {
+            showToast('失败: ' + (data.message || ('HTTP ' + resp.status)), false);
+            return null;
+          }
+          return data;
+        } catch (err) {
+          showToast('网络请求失败: ' + err.message, false);
+          return null;
+        }
+      }
+
+      function resizeCanvas() {
+        const rect = canvas.parentElement.getBoundingClientRect();
+        const w = Math.max(100, Math.round(rect.width));
+        const h = Math.max(100, Math.round(rect.height));
+        if (canvas.width !== w || canvas.height !== h) {
+          canvas.width = w;
+          canvas.height = h;
+        }
+      }
+
+      function centerOnWorld(wx, wy, newScale) {
+        if (typeof newScale === 'number' && isFinite(newScale)) {
+          scale = Math.max(5.0, Math.min(400.0, newScale));
+        }
+        panX = -wx * scale;
+        panY = wy * scale;
+      }
+
+      function resetView() {
+        if (telemetry && telemetry.map_meta && telemetry.map_meta.width > 0 && telemetry.map_meta.height > 0) {
+          const m = telemetry.map_meta;
+          const mapW = m.width * m.resolution;
+          const mapH = m.height * m.resolution;
+          const c = Math.cos(m.origin_yaw);
+          const s = Math.sin(m.origin_yaw);
+          const cx = m.origin_x + c * (mapW * 0.5) - s * (mapH * 0.5);
+          const cy = m.origin_y + s * (mapW * 0.5) + c * (mapH * 0.5);
+          const fitScale = Math.min(
+            (canvas.width * 0.85) / Math.max(mapW, 1.0),
+            (canvas.height * 0.85) / Math.max(mapH, 1.0)
+          );
+          centerOnWorld(cx, cy, Math.max(8.0, Math.min(120.0, fitScale)));
+          return;
+        }
+        if (telemetry && telemetry.pose && telemetry.pose.valid) {
+          centerOnWorld(telemetry.pose.x, telemetry.pose.y, 45.0);
+          return;
+        }
+        centerOnWorld(0.0, 0.0, 40.0);
+      }
+
+      function setMode(nextMode) {
+        mode = nextMode;
+        dragPoseStart = null;
+        dragPoseEnd = null;
+        if (mode !== 'draw_zone') {
+          draftZonePoints = [];
+        }
+        document.querySelectorAll('.mode-btn').forEach(function (btn) {
+          btn.classList.toggle('active', btn.dataset.mode === mode);
+        });
+        canvas.classList.toggle('mode-interactive', mode !== 'view');
+        updateDrawSubbar();
+      }
+
+      function updateDrawSubbar() {
+        if (mode === 'draw_zone') {
+          drawSubbar.classList.add('visible');
+          drawStatusText.textContent =
+            '绘制禁行区：左键依次点选顶点（已选 ' + draftZonePoints.length + ' 点，至少 3 点）';
+        } else {
+          drawSubbar.classList.remove('visible');
+        }
+      }
+
+      function suggestNextWaypointName() {
+        const used = new Set();
+        if (telemetry && Array.isArray(telemetry.waypoints)) {
+          telemetry.waypoints.forEach(function (w) {
+            if (w && w.name) used.add(String(w.name));
+          });
+        }
+        let idx = 1;
+        while (used.has('P' + idx)) {
+          idx += 1;
+        }
+        return 'P' + idx;
+      }
+
+      function suggestNextZoneName() {
+        const count = (telemetry && Array.isArray(telemetry.keepout_zones))
+          ? telemetry.keepout_zones.length + 1
+          : 1;
+        return '禁行区' + count;
+      }
+
+      function getTimeoutSec() {
+        const v = parseFloat(inputTimeout.value);
+        return (isFinite(v) && v > 0) ? v : 60.0;
+      }
+
+      // Sidebar rendering (XSS-safe DOM creation)
+      function renderWaypointList(wps, assetsOnline, executorOnline) {
+        const sig = JSON.stringify(wps) + '|' + assetsOnline + '|' + executorOnline;
+        if (sig === lastWpSig) return;
+        lastWpSig = sig;
+
+        wpCountEl.textContent = String(wps.length);
+        waypointListEl.textContent = '';
+
+        if (!wps.length) {
+          const tip = document.createElement('div');
+          tip.className = 'empty-tip';
+          tip.textContent = '暂无点位，可在地图上“添加点位”或点击“以当前位姿存点”。';
+          waypointListEl.appendChild(tip);
+          return;
+        }
+
+        wps.forEach(function (wp) {
+          const item = document.createElement('div');
+          item.className = 'asset-item';
+
+          const info = document.createElement('div');
+          info.className = 'asset-info';
+
+          const nameEl = document.createElement('div');
+          nameEl.className = 'asset-name';
+          nameEl.textContent = String(wp.name || '');
+
+          const metaEl = document.createElement('div');
+          metaEl.className = 'asset-meta mono';
+          const x = Number(wp.x || 0).toFixed(2);
+          const y = Number(wp.y || 0).toFixed(2);
+          const yaw = Number(wp.yaw || 0).toFixed(2);
+          metaEl.textContent = '(' + x + ', ' + y + ', yaw ' + yaw + ')';
+
+          info.appendChild(nameEl);
+          info.appendChild(metaEl);
+
+          const actions = document.createElement('div');
+          actions.className = 'asset-actions';
+
+          const btnGoto = document.createElement('button');
+          btnGoto.className = 'btn success';
+          btnGoto.textContent = '前往 (Goto)';
+          btnGoto.disabled = !executorOnline;
+          btnGoto.addEventListener('click', async function () {
+            const res = await apiPost('/api/nav/goto', {
+              waypoint_name: wp.name,
+              timeout_sec: getTimeoutSec(),
+            });
+            if (res) {
+              showToast('已派发前往点位: ' + wp.name, true);
+            }
+          });
+
+          const btnDel = document.createElement('button');
+          btnDel.className = 'btn danger';
+          btnDel.textContent = '删除';
+          btnDel.disabled = !assetsOnline;
+          btnDel.addEventListener('click', async function () {
+            const res = await apiPost('/api/waypoints/delete', { name: wp.name });
+            if (res) {
+              showToast('已删除点位: ' + wp.name, true);
+            }
+          });
+
+          actions.appendChild(btnGoto);
+          actions.appendChild(btnDel);
+
+          item.appendChild(info);
+          item.appendChild(actions);
+          waypointListEl.appendChild(item);
+        });
+      }
+
+      function renderKeepoutList(zones, assetsOnline) {
+        const sig = JSON.stringify(zones) + '|' + assetsOnline;
+        if (sig === lastKoSig) return;
+        lastKoSig = sig;
+
+        koCountEl.textContent = String(zones.length);
+        keepoutListEl.textContent = '';
+
+        if (!zones.length) {
+          const tip = document.createElement('div');
+          tip.className = 'empty-tip';
+          tip.textContent = '暂无禁行区，切换工具条“绘制禁行区”在地图上多点绘制。';
+          keepoutListEl.appendChild(tip);
+          return;
+        }
+
+        zones.forEach(function (z) {
+          const item = document.createElement('div');
+          item.className = 'asset-item';
+          item.addEventListener('mouseenter', function () {
+            hoveredZoneId = String(z.id || '');
+          });
+          item.addEventListener('mouseleave', function () {
+            if (hoveredZoneId === String(z.id || '')) {
+              hoveredZoneId = null;
+            }
+          });
+
+          const info = document.createElement('div');
+          info.className = 'asset-info';
+
+          const nameEl = document.createElement('div');
+          nameEl.className = 'asset-name';
+          nameEl.textContent = String(z.name || z.id || '');
+
+          const metaEl = document.createElement('div');
+          metaEl.className = 'asset-meta mono';
+          const nPts = Array.isArray(z.points) ? z.points.length : 0;
+          metaEl.textContent = 'id: ' + String(z.id || '') + ' | ' + nPts + ' 顶点';
+
+          info.appendChild(nameEl);
+          info.appendChild(metaEl);
+
+          const actions = document.createElement('div');
+          actions.className = 'asset-actions';
+
+          const btnDel = document.createElement('button');
+          btnDel.className = 'btn danger';
+          btnDel.textContent = '删除';
+          btnDel.disabled = !assetsOnline;
+          btnDel.addEventListener('click', async function () {
+            const res = await apiPost('/api/keepout/delete', { id: z.id });
+            if (res) {
+              showToast('已删除禁行区: ' + (z.name || z.id), true);
+            }
+          });
+
+          actions.appendChild(btnDel);
+          item.appendChild(info);
+          item.appendChild(actions);
+          keepoutListEl.appendChild(item);
+        });
+      }
+
+      function updateStatusUI() {
+        connDot.classList.toggle('online', isOnline);
+        if (!telemetry) {
+          badgeMode.textContent = isOnline ? '在线' : '未连接';
+          badgeMode.className = 'badge ' + (isOnline ? 'info' : 'err');
+          return;
+        }
+
+        const caps = telemetry.capabilities || {};
+        const assetsOnline = Boolean(caps.assets_manager_online);
+        const executorOnline = Boolean(caps.task_executor_online);
+        const isNavMode = assetsOnline || executorOnline;
+
+        badgeMode.textContent = isNavMode ? '导航控制' : '纯建图';
+        badgeMode.className = 'badge ' + (isNavMode ? 'ok' : 'info');
+
+        // Frame & pose badges
+        const pose = telemetry.pose || {};
+        if (pose.valid) {
+          if (pose.frame === 'map') {
+            badgeFrame.textContent = 'TF: map';
+            badgeFrame.className = 'badge ok';
+          } else {
+            badgeFrame.textContent = 'TF: ' + (pose.frame || 'odom') + ' (未标定)';
+            badgeFrame.className = 'badge warn';
+          }
+          const deg = (Number(pose.yaw || 0) * 180.0 / Math.PI).toFixed(1);
+          badgePose.textContent =
+            'X:' + Number(pose.x || 0).toFixed(2) +
+            ' Y:' + Number(pose.y || 0).toFixed(2) +
+            ' Yaw:' + Number(pose.yaw || 0).toFixed(2) + ' (' + deg + '°)';
+        } else {
+          badgeFrame.textContent = 'TF: 无位姿';
+          badgeFrame.className = 'badge err';
+          badgePose.textContent = 'X: -- Y: -- Yaw: --';
+        }
+
+        const hz = Number(telemetry.scan_hz || 0);
+        badgeScan.textContent = 'Scan: ' + hz.toFixed(1) + ' Hz';
+        badgeScan.className = 'badge mono ' + (hz > 0.5 ? 'ok' : 'warn');
+
+        const area = telemetry.map_meta ? Number(telemetry.map_meta.explored_area_m2 || 0) : 0;
+        badgeArea.textContent = '面积: ' + area.toFixed(1) + ' m²';
+
+        // Task status
+        const ts = telemetry.task_status || {};
+        const state = String(ts.state || 'IDLE').toUpperCase();
+        const reason = String(ts.reason || '');
+        const dist = Number(ts.distance_remaining || 0).toFixed(2);
+        const elapsed = Number(ts.elapsed_sec || 0).toFixed(1);
+
+        if (state === 'RUNNING') {
+          badgeTask.textContent = '任务: RUNNING (' + (ts.waypoint_name || '') + ' ' + dist + 'm)';
+          badgeTask.className = 'badge info';
+          activeTaskCard.style.display = 'flex';
+          activeTaskText.textContent =
+            '目标: ' + (ts.waypoint_name || '--') +
+            ' | 剩余: ' + dist + ' m | 耗时: ' + elapsed + ' s';
+        } else {
+          activeTaskCard.style.display = 'none';
+          badgeTask.textContent = '任务: ' + state + (reason && reason !== 'OK' ? ' (' + reason + ')' : '');
+          if (state === 'SUCCEEDED') badgeTask.className = 'badge ok';
+          else if (state === 'FAILED') badgeTask.className = 'badge err';
+          else if (state === 'CANCELED') badgeTask.className = 'badge warn';
+          else badgeTask.className = 'badge';
+        }
+
+        // Safety & RTK
+        const safety = String(telemetry.safety_status || 'UNKNOWN');
+        badgeSafety.textContent = '安全: ' + safety;
+        badgeSafety.className = 'badge ' + (
+          safety === 'OK' || safety === 'IDLE_WATCHDOG_ZERO' ? 'ok' :
+          (safety === 'UNKNOWN' ? '' : 'warn')
+        );
+
+        const rtkMode = (telemetry.rtk_status && telemetry.rtk_status.mode) ? String(telemetry.rtk_status.mode) : 'DISABLED';
+        badgeRtk.textContent = 'RTK: ' + rtkMode;
+        badgeRtk.className = 'badge ' + (
+          rtkMode === 'RTK_FIXED' ? 'ok' :
+          (rtkMode === 'RTK_FLOAT' ? 'warn' : '')
+        );
+
+        // Assets availability UI
+        assetsOfflineHint.style.display = assetsOnline ? 'none' : 'block';
+        sectionWaypoints.classList.toggle('dimmed', !assetsOnline);
+        sectionKeepout.classList.toggle('dimmed', !assetsOnline);
+        btnSaveCurrentPose.disabled = !assetsOnline || !pose.valid;
+        btnClearKeepout.disabled = !assetsOnline;
+
+        renderWaypointList(
+          Array.isArray(telemetry.waypoints) ? telemetry.waypoints : [],
+          assetsOnline,
+          executorOnline
+        );
+        renderKeepoutList(
+          Array.isArray(telemetry.keepout_zones) ? telemetry.keepout_zones : [],
+          assetsOnline
+        );
+      }
+
+      // Map PNG seamless async loader
+      function checkReloadMapPng() {
+        if (!telemetry || !telemetry.map_meta) return;
+        const ver = Number(telemetry.map_meta.version || 0);
+        if (ver <= 0 || ver === loadedMapVersion || ver === loadingMapVersion) return;
+
+        loadingMapVersion = ver;
+        const img = new Image();
+        img.onload = function () {
+          mapImg = img;
+          loadedMapVersion = ver;
+          loadingMapVersion = 0;
+          if (!hasAutoFitted) {
+            hasAutoFitted = true;
+            resetView();
+          }
+        };
+        img.onerror = function () {
+          loadingMapVersion = 0;
+        };
+        img.src = '/api/map.png?v=' + ver;
+      }
+
+      // Serial async telemetry polling loop (180 ms interval, no request piling)
+      async function pollLoop() {
+        while (true) {
+          try {
+            const resp = await fetch('/api/telemetry', { cache: 'no-store' });
+            if (resp.ok) {
+              telemetry = await resp.json();
+              isOnline = true;
+              checkReloadMapPng();
+              if (!hasAutoFitted && telemetry.pose && telemetry.pose.valid && (!telemetry.map_meta || telemetry.map_meta.width === 0)) {
+                hasAutoFitted = true;
+                resetView();
+              }
+              if (followRobot && telemetry.pose && telemetry.pose.valid) {
+                centerOnWorld(telemetry.pose.x, telemetry.pose.y);
+              }
+            } else {
+              isOnline = false;
+            }
+          } catch (_err) {
+            isOnline = false;
+          }
+          updateStatusUI();
+          await new Promise(function (resolve) { setTimeout(resolve, 180); });
+        }
+      }
+
+      // Canvas rendering helpers
+      function drawGrid() {
+        let stepM = 1.0;
+        if (scale < 15) stepM = 5.0;
+        else if (scale < 30) stepM = 2.0;
+        else if (scale > 120) stepM = 0.5;
+
+        const [minX, maxY] = screenToWorld(0, 0);
+        const [maxX, minY] = screenToWorld(canvas.width, canvas.height);
+
+        const startX = Math.floor(minX / stepM) * stepM;
+        const startY = Math.floor(minY / stepM) * stepM;
+
+        ctx.save();
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        for (let x = startX; x <= maxX; x += stepM) {
+          const [sx] = worldToScreen(x, 0);
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, canvas.height);
+        }
+        for (let y = startY; y <= maxY; y += stepM) {
+          const [, sy] = worldToScreen(0, y);
+          ctx.moveTo(0, sy);
+          ctx.lineTo(canvas.width, sy);
+        }
+        ctx.stroke();
+
+        // Origin axes (X red, Y green)
+        const [ox, oy] = worldToScreen(0, 0);
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = 'rgba(239, 68, 68, 0.55)';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox + 26, oy);
+        ctx.stroke();
+
+        ctx.strokeStyle = 'rgba(34, 197, 94, 0.55)';
+        ctx.beginPath();
+        ctx.moveTo(ox, oy);
+        ctx.lineTo(ox, oy - 26);
+        ctx.stroke();
+        ctx.restore();
+      }
+
+      function drawArrow(sx, sy, yawRad, lenPx, color) {
+        const ex = sx + Math.cos(-yawRad) * lenPx;
+        const ey = sy + Math.sin(-yawRad) * lenPx;
+        const head = 9;
+        const angle = -yawRad;
+
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(sx, sy);
+        ctx.lineTo(ex, ey);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(ex, ey);
+        ctx.lineTo(ex - head * Math.cos(angle - 0.45), ey - head * Math.sin(angle - 0.45));
+        ctx.lineTo(ex - head * Math.cos(angle + 0.45), ey - head * Math.sin(angle + 0.45));
+        ctx.closePath();
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function renderFrame() {
+        resizeCanvas();
+        ctx.fillStyle = '#141c2b';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+        // 1. OccupancyGrid PNG map (exact Section 2.1 formula)
+        if (mapImg && telemetry && telemetry.map_meta && telemetry.map_meta.width > 0) {
+          const m = telemetry.map_meta;
+          const [ox, oy] = worldToScreen(m.origin_x, m.origin_y);
+          ctx.save();
+          ctx.translate(ox, oy);
+          ctx.rotate(-m.origin_yaw);
+          ctx.imageSmoothingEnabled = false;
+          ctx.drawImage(
+            mapImg,
+            0,
+            -m.height * m.resolution * scale,
+            m.width * m.resolution * scale,
+            m.height * m.resolution * scale
+          );
+          ctx.restore();
+        }
+
+        // 2. Metric grid overlay
+        if (layerChecks.grid.checked) {
+          drawGrid();
+        }
+
+        if (telemetry) {
+          // 3. Keepout zones
+          if (layerChecks.keepout.checked && Array.isArray(telemetry.keepout_zones)) {
+            telemetry.keepout_zones.forEach(function (z) {
+              if (!z || !Array.isArray(z.points) || z.points.length < 3) return;
+              const isHover = hoveredZoneId && hoveredZoneId === String(z.id || '');
+              ctx.save();
+              ctx.beginPath();
+              let sumX = 0;
+              let sumY = 0;
+              z.points.forEach(function (pt, idx) {
+                const [sx, sy] = worldToScreen(pt[0], pt[1]);
+                sumX += sx;
+                sumY += sy;
+                if (idx === 0) ctx.moveTo(sx, sy);
+                else ctx.lineTo(sx, sy);
+              });
+              ctx.closePath();
+              ctx.fillStyle = isHover ? 'rgba(250, 204, 21, 0.36)' : 'rgba(239, 68, 68, 0.28)';
+              ctx.strokeStyle = isHover ? '#facc15' : '#ef4444';
+              ctx.lineWidth = isHover ? 3 : 2;
+              ctx.fill();
+              ctx.stroke();
+
+              const cx = sumX / z.points.length;
+              const cy = sumY / z.points.length;
+              ctx.font = 'bold 12px sans-serif';
+              ctx.textAlign = 'center';
+              ctx.textBaseline = 'middle';
+              ctx.fillStyle = isHover ? '#fef08a' : '#fecaca';
+              ctx.fillText(String(z.name || z.id || ''), cx, cy);
+              ctx.restore();
+            });
+          }
+
+          // 4. Historical trail
+          if (layerChecks.trail.checked && Array.isArray(telemetry.trail) && telemetry.trail.length >= 2) {
+            ctx.save();
+            ctx.strokeStyle = '#38bdf8';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            telemetry.trail.forEach(function (pt, idx) {
+              const [sx, sy] = worldToScreen(pt[0], pt[1]);
+              if (idx === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            });
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // 5. Global plan path
+          if (layerChecks.plan.checked && Array.isArray(telemetry.plan) && telemetry.plan.length >= 2) {
+            ctx.save();
+            ctx.strokeStyle = '#22c55e';
+            ctx.lineWidth = 3;
+            ctx.beginPath();
+            telemetry.plan.forEach(function (pt, idx) {
+              const [sx, sy] = worldToScreen(pt[0], pt[1]);
+              if (idx === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            });
+            ctx.stroke();
+            const last = telemetry.plan[telemetry.plan.length - 1];
+            const [gx, gy] = worldToScreen(last[0], last[1]);
+            ctx.fillStyle = '#22c55e';
+            ctx.beginPath();
+            ctx.arc(gx, gy, 4.5, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.restore();
+          }
+
+          // 6. Waypoints
+          if (layerChecks.waypoints.checked && Array.isArray(telemetry.waypoints)) {
+            const activeWp = (telemetry.task_status && telemetry.task_status.state === 'RUNNING')
+              ? String(telemetry.task_status.waypoint_name || '')
+              : '';
+            telemetry.waypoints.forEach(function (wp) {
+              const [sx, sy] = worldToScreen(Number(wp.x || 0), Number(wp.y || 0));
+              const yaw = Number(wp.yaw || 0);
+              const isTarget = activeWp && activeWp === String(wp.name || '');
+              const col = isTarget ? '#22c55e' : '#38bdf8';
+
+              drawArrow(sx, sy, yaw, 20, col);
+
+              ctx.save();
+              ctx.fillStyle = '#0f172a';
+              ctx.strokeStyle = col;
+              ctx.lineWidth = 2.5;
+              ctx.beginPath();
+              ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+
+              const label = String(wp.name || '');
+              ctx.font = 'bold 12px sans-serif';
+              const tw = ctx.measureText(label).width;
+              ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+              ctx.fillRect(sx + 9, sy - 10, tw + 10, 18);
+              ctx.strokeStyle = col;
+              ctx.lineWidth = 1;
+              ctx.strokeRect(sx + 9, sy - 10, tw + 10, 18);
+              ctx.fillStyle = '#f8fafc';
+              ctx.textAlign = 'left';
+              ctx.textBaseline = 'middle';
+              ctx.fillText(label, sx + 14, sy - 1);
+              ctx.restore();
+            });
+          }
+
+          // 7. LaserScan points in red
+          const pose = telemetry.pose;
+          if (layerChecks.scan.checked && pose && pose.valid && Array.isArray(telemetry.scan) && telemetry.scan.length > 0) {
+            const px = Number(pose.x || 0);
+            const py = Number(pose.y || 0);
+            const pyaw = Number(pose.yaw || 0);
+            const c = Math.cos(pyaw);
+            const s = Math.sin(pyaw);
+            ctx.save();
+            ctx.fillStyle = '#ff3b3b';
+            for (let i = 0; i < telemetry.scan.length; i++) {
+              const pt = telemetry.scan[i];
+              const wx = px + pt[0] * c - pt[1] * s;
+              const wy = py + pt[0] * s + pt[1] * c;
+              const [sx, sy] = worldToScreen(wx, wy);
+              ctx.fillRect(sx - 1.5, sy - 1.5, 3, 3);
+            }
+            ctx.restore();
+          }
+
+          // 8. Robot real footprint (0.76m x 0.40m: x in [-0.38, +0.38], y in [-0.20, +0.20])
+          if (pose && pose.valid) {
+            const [rx, ry] = worldToScreen(Number(pose.x || 0), Number(pose.y || 0));
+            const ryaw = Number(pose.yaw || 0);
+            ctx.save();
+            ctx.translate(rx, ry);
+            ctx.rotate(-ryaw);
+
+            const halfL = 0.38 * scale;
+            const halfW = 0.20 * scale;
+            ctx.fillStyle = 'rgba(250, 204, 21, 0.22)';
+            ctx.strokeStyle = '#facc15';
+            ctx.lineWidth = 2.2;
+            ctx.fillRect(-halfL, -halfW, halfL * 2, halfW * 2);
+            ctx.strokeRect(-halfL, -halfW, halfL * 2, halfW * 2);
+
+            // Front heading arrow (+X direction)
+            const arrowLen = Math.max(halfL + 10, 20);
+            ctx.strokeStyle = '#facc15';
+            ctx.fillStyle = '#facc15';
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.moveTo(0, 0);
+            ctx.lineTo(arrowLen, 0);
+            ctx.stroke();
+
+            ctx.beginPath();
+            ctx.moveTo(arrowLen + 4, 0);
+            ctx.lineTo(arrowLen - 5, -5);
+            ctx.lineTo(arrowLen - 5, 5);
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+          }
+        }
+
+        // 9. Interactive pose drag preview (init_pose / add_wp)
+        if (dragPoseStart && dragPoseEnd && (mode === 'init_pose' || mode === 'add_wp')) {
+          const [sx, sy] = worldToScreen(dragPoseStart.wx, dragPoseStart.wy);
+          const dx = dragPoseEnd.wx - dragPoseStart.wx;
+          const dy = dragPoseEnd.wy - dragPoseStart.wy;
+          const yaw = (Math.hypot(dx, dy) > 0.02) ? Math.atan2(dy, dx) : 0.0;
+          const col = mode === 'init_pose' ? '#f59e0b' : '#38bdf8';
+          drawArrow(sx, sy, yaw, Math.max(28, Math.hypot(dx, dy) * scale), col);
+          ctx.save();
+          ctx.fillStyle = col;
+          ctx.beginPath();
+          ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+
+        // 10. Draft keepout polygon preview
+        if (mode === 'draw_zone' && draftZonePoints.length > 0) {
+          ctx.save();
+          ctx.beginPath();
+          draftZonePoints.forEach(function (pt, idx) {
+            const [sx, sy] = worldToScreen(pt[0], pt[1]);
+            if (idx === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          });
+          if (hoverWorld) {
+            const [hx, hy] = worldToScreen(hoverWorld.wx, hoverWorld.wy);
+            ctx.lineTo(hx, hy);
+          }
+          if (draftZonePoints.length >= 2) {
+            const [fx, fy] = worldToScreen(draftZonePoints[0][0], draftZonePoints[0][1]);
+            ctx.lineTo(fx, fy);
+          }
+          ctx.fillStyle = 'rgba(239, 68, 68, 0.2)';
+          if (draftZonePoints.length >= 3) ctx.fill();
+          ctx.setLineDash([6, 4]);
+          ctx.strokeStyle = '#f87171';
+          ctx.lineWidth = 2;
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          draftZonePoints.forEach(function (pt, idx) {
+            const [sx, sy] = worldToScreen(pt[0], pt[1]);
+            ctx.fillStyle = '#ef4444';
+            ctx.strokeStyle = '#ffffff';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+
+            ctx.font = 'bold 11px monospace';
+            ctx.fillStyle = '#ffffff';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(idx + 1), sx, sy - 13);
+          });
+          ctx.restore();
+        }
+
+        requestAnimationFrame(renderFrame);
+      }
+
+      // Pointer & wheel interactions
+      function getCanvasPoint(e) {
+        const rect = canvas.getBoundingClientRect();
+        return [e.clientX - rect.left, e.clientY - rect.top];
+      }
+
+      canvas.addEventListener('pointerdown', function (e) {
+        if (e.button !== 0 && e.pointerType === 'mouse') return;
+        canvas.setPointerCapture(e.pointerId);
+        const [sx, sy] = getCanvasPoint(e);
+        const [wx, wy] = screenToWorld(sx, sy);
+
+        if (mode === 'view') {
+          isPanning = true;
+          pointerMoved = false;
+          panStartSx = sx;
+          panStartSy = sy;
+          panOriginX = panX;
+          panOriginY = panY;
+          canvas.classList.add('dragging');
+          if (followRobot) {
+            followRobot = false;
+            btnFollowRobot.textContent = '跟随狗: 关';
+            btnFollowRobot.classList.remove('active');
+          }
+        } else if (mode === 'init_pose' || mode === 'add_wp') {
+          dragPoseStart = { wx: wx, wy: wy };
+          dragPoseEnd = { wx: wx, wy: wy };
+        } else if (mode === 'draw_zone') {
+          draftZonePoints.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
+          updateDrawSubbar();
+        }
+      });
+
+      canvas.addEventListener('pointermove', function (e) {
+        const [sx, sy] = getCanvasPoint(e);
+        const [wx, wy] = screenToWorld(sx, sy);
+        hoverWorld = { wx: wx, wy: wy };
+        hoverCoordsEl.textContent = '鼠标: (' + wx.toFixed(2) + ', ' + wy.toFixed(2) + ')';
+
+        if (isPanning) {
+          const dx = sx - panStartSx;
+          const dy = sy - panStartSy;
+          if (Math.hypot(dx, dy) > 3) pointerMoved = true;
+          panX = panOriginX + dx;
+          panY = panOriginY + dy;
+        } else if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp')) {
+          dragPoseEnd = { wx: wx, wy: wy };
+        }
+      });
+
+      canvas.addEventListener('pointerup', async function (e) {
+        const [sx, sy] = getCanvasPoint(e);
+        const [wx, wy] = screenToWorld(sx, sy);
+
+        if (isPanning) {
+          isPanning = false;
+          canvas.classList.remove('dragging');
+          if (!pointerMoved) {
+            const coordStr = '(' + wx.toFixed(3) + ', ' + wy.toFixed(3) + ')';
+            clickedCoordsEl.textContent = '点击: ' + coordStr;
+            if (navigator.clipboard && navigator.clipboard.writeText) {
+              navigator.clipboard.writeText(wx.toFixed(3) + ', ' + wy.toFixed(3)).catch(function () {});
+            }
+          }
+          return;
+        }
+
+        if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp')) {
+          const start = dragPoseStart;
+          const dx = wx - start.wx;
+          const dy = wy - start.wy;
+          const yaw = (Math.hypot(dx, dy) > 0.03) ? Math.atan2(dy, dx) : 0.0;
+          dragPoseStart = null;
+          dragPoseEnd = null;
+
+          if (mode === 'init_pose') {
+            const res = await apiPost('/api/initial_pose', {
+              x: Number(start.wx.toFixed(4)),
+              y: Number(start.wy.toFixed(4)),
+              yaw: Number(yaw.toFixed(4)),
+              frame_id: 'map',
+            });
+            if (res) {
+              showToast(
+                '已标定初始位姿 (' + start.wx.toFixed(2) + ', ' + start.wy.toFixed(2) + ', yaw=' + yaw.toFixed(2) + ')',
+                true
+              );
+              setMode('view');
+            }
+          } else if (mode === 'add_wp') {
+            const defaultName = suggestNextWaypointName();
+            const wpName = window.prompt('请输入点位名称:', defaultName);
+            if (wpName && wpName.trim()) {
+              const res = await apiPost('/api/waypoints/upsert', {
+                name: wpName.trim(),
+                x: Number(start.wx.toFixed(4)),
+                y: Number(start.wy.toFixed(4)),
+                yaw: Number(yaw.toFixed(4)),
+              });
+              if (res) {
+                showToast('已保存点位: ' + wpName.trim(), true);
+                setMode('view');
+              }
+            }
+          }
+        }
+      });
+
+      canvas.addEventListener('wheel', function (e) {
+        e.preventDefault();
+        const [sx, sy] = getCanvasPoint(e);
+        const [wxBefore, wyBefore] = screenToWorld(sx, sy);
+        const factor = e.deltaY < 0 ? 1.15 : (1.0 / 1.15);
+        scale = Math.max(5.0, Math.min(400.0, scale * factor));
+        panX = sx - canvas.width * 0.5 - wxBefore * scale;
+        panY = sy - canvas.height * 0.5 + wyBefore * scale;
+      }, { passive: false });
+
+      // Toolbar & sidebar button handlers
+      document.getElementById('btnToggleSidebar').addEventListener('click', function () {
+        sidebar.classList.toggle('collapsed');
+      });
+
+      document.querySelectorAll('.mode-btn').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          setMode(btn.dataset.mode);
+        });
+      });
+
+      document.getElementById('btnResetView').addEventListener('click', function () {
+        resetView();
+      });
+
+      btnFollowRobot.addEventListener('click', function () {
+        followRobot = !followRobot;
+        btnFollowRobot.textContent = followRobot ? '跟随狗: 开' : '跟随狗: 关';
+        btnFollowRobot.classList.toggle('active', followRobot);
+        if (followRobot && telemetry && telemetry.pose && telemetry.pose.valid) {
+          centerOnWorld(telemetry.pose.x, telemetry.pose.y);
+        }
+      });
+
+      document.getElementById('btnClearTrail').addEventListener('click', async function () {
+        const res = await apiPost('/api/trail/clear', {});
+        if (res) showToast('已清空轨迹尾迹', true);
+      });
+
+      document.getElementById('btnEstop').addEventListener('click', async function () {
+        const res = await apiPost('/api/nav/stop', {});
+        if (res) showToast('已触发急停 STOP（已取消目标并下发零速度）', true);
+      });
+
+      document.getElementById('btnCancelTask').addEventListener('click', async function () {
+        const tid = (telemetry && telemetry.task_status) ? telemetry.task_status.task_id : '';
+        const res = await apiPost('/api/nav/cancel', { task_id: tid || '' });
+        if (res) showToast('已发送取消任务指令', true);
+      });
+
+      btnSaveCurrentPose.addEventListener('click', async function () {
+        if (!telemetry || !telemetry.pose || !telemetry.pose.valid) {
+          showToast('当前无有效机器人位姿，无法存点', false);
+          return;
+        }
+        const defaultName = suggestNextWaypointName();
+        const wpName = window.prompt('以当前位姿保存点位，请输入名称:', defaultName);
+        if (!wpName || !wpName.trim()) return;
+        const p = telemetry.pose;
+        const res = await apiPost('/api/waypoints/upsert', {
+          name: wpName.trim(),
+          x: Number(p.x),
+          y: Number(p.y),
+          yaw: Number(p.yaw),
+        });
+        if (res) showToast('已按当前位姿保存点位: ' + wpName.trim(), true);
+      });
+
+      btnClearKeepout.addEventListener('click', async function () {
+        if (!window.confirm('确认清空全部硬禁行区？此操作将立即刷新导航代价地图并落盘。')) {
+          return;
+        }
+        const res = await apiPost('/api/keepout/clear', {});
+        if (res) showToast('已清空全部硬禁行区', true);
+      });
+
+      document.getElementById('btnUndoVertex').addEventListener('click', function () {
+        if (draftZonePoints.length > 0) {
+          draftZonePoints.pop();
+          updateDrawSubbar();
+        }
+      });
+
+      document.getElementById('btnCancelDraw').addEventListener('click', function () {
+        setMode('view');
+      });
+
+      document.getElementById('btnSaveZone').addEventListener('click', async function () {
+        if (draftZonePoints.length < 3) {
+          showToast('禁行区多边形至少需要 3 个顶点', false);
+          return;
+        }
+        const defaultName = suggestNextZoneName();
+        const zoneName = window.prompt('请输入硬禁行区名称:', defaultName);
+        if (!zoneName || !zoneName.trim()) return;
+        const zoneId = 'z_' + Date.now();
+        const res = await apiPost('/api/keepout/upsert', {
+          id: zoneId,
+          name: zoneName.trim(),
+          points: draftZonePoints.slice(),
+        });
+        if (res) {
+          showToast('已保存并生效硬禁行区: ' + zoneName.trim(), true);
+          setMode('view');
+        }
+      });
+
+      // Keyboard shortcuts (Esc cancels mode/drawing; R resets view)
+      window.addEventListener('keydown', function (e) {
+        const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+        if (e.key === 'Escape') {
+          if (mode !== 'view') {
+            setMode('view');
+            showToast('已退出当前交互模式', true);
+          }
+          return;
+        }
+        if (tag === 'input' || tag === 'textarea') return;
+        if (e.key === 'r' || e.key === 'R') {
+          resetView();
+        }
+      });
+
+      window.addEventListener('resize', resizeCanvas);
+
+      // Start render & polling loops
+      resizeCanvas();
+      requestAnimationFrame(renderFrame);
+      pollLoop();
+    })();
+  </script>
+</body>
+</html>
