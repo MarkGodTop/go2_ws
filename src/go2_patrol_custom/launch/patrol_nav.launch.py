@@ -14,7 +14,7 @@ from nav2_common.launch import RewrittenYaml
 def generate_launch_description():
     pkg_custom = get_package_share_directory('go2_patrol_custom')
     default_params = os.path.join(pkg_custom, 'config', 'nav2_foxy_go2_params.yaml')
-    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_no_backup.xml')
+    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_and_recovery.xml')
     default_rtk_params = os.path.join(pkg_custom, 'config', 'rtk_ekf_foxy.yaml')
     default_data_dir = os.path.join(os.getcwd(), 'data')
 
@@ -273,7 +273,7 @@ def generate_launch_description():
                 'cmd_vel_out': '/cmd_vel',
                 'scan_topic': scan_topic,
                 'max_vx': 0.40,
-                'min_vx': 0.0,
+                'min_vx': -0.25,
                 'max_vy': 0.15,
                 'max_wz': 0.50,
                 'watchdog_timeout': 0.50,

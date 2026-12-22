@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Velocity safety filter for Unitree Go2 EDU on ROS 2 Foxy.
+"""Velocity safety filter for Unitree Go2 EDU (Unitree 4D LiDAR L2) on ROS 2 Foxy.
 
 Features:
-1. Clamps linear/angular velocities and blocks blind reverse (min_vx >= 0.0).
+1. Clamps linear/angular velocities; controls low-speed reverse via min_vx
+   (defaults to 0.0 for standalone safety; explicitly enabled in launch files).
 2. Enforces a watchdog timeout that zeroes /cmd_vel if Nav2 stalls.
-3. Monitors front LaserScan sector for hard obstacle stop (pedestrian safety).
+3. Monitors front LaserScan sector for hard obstacle stop (pedestrian safety),
+   while allowing slow reverse to escape close front obstacles when min_vx < 0.
 """
 
 import math
@@ -144,7 +146,7 @@ class CmdVelSafetyFilter(Node):
             self._publish_status('IDLE_WATCHDOG_ZERO')
             return
 
-        # 2. Velocity clamp (blocks blind reverse when min_vx >= 0.0)
+        # 2. Velocity clamp (min_vx controls low-speed reverse; defaults to 0.0 for standalone safety)
         vx = clamp(float(self.last_cmd.linear.x), min_vx, max_vx)
         vy = clamp(float(self.last_cmd.linear.y), -max_vy, max_vy)
         wz = clamp(float(self.last_cmd.angular.z), -max_wz, max_wz)
@@ -152,14 +154,17 @@ class CmdVelSafetyFilter(Node):
         # 3. Fresh scan guard
         scan_stale = (self.last_scan_time is None) or ((now - self.last_scan_time) > scan_timeout)
         if req_scan and scan_stale:
+            vx = 0.0
+            self._publish_status('SCAN_STALE_BLOCK_LINEAR_X')
+        elif self.full_blocked:
             if vx > 0.0:
                 vx = 0.0
-            self._publish_status('SCAN_STALE_BLOCK_FORWARD')
-        elif self.full_blocked:
-            vx = 0.0
             vy = 0.0
             wz = 0.0
-            self._publish_status('HARD_FULL_STOP (dist=%.2fm)' % self.nearest_front_dist)
+            if vx < 0.0:
+                self._publish_status('HARD_FULL_STOP_ALLOW_REVERSE (dist=%.2fm)' % self.nearest_front_dist)
+            else:
+                self._publish_status('HARD_FULL_STOP (dist=%.2fm)' % self.nearest_front_dist)
         elif self.front_blocked and vx > 0.0:
             vx = 0.0
             self._publish_status('FRONT_STOP_ALLOW_TURN (dist=%.2fm)' % self.nearest_front_dist)

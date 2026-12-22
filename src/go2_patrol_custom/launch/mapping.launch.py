@@ -15,7 +15,7 @@ def generate_launch_description():
     pkg_custom = get_package_share_directory('go2_patrol_custom')
     default_slam_params = os.path.join(pkg_custom, 'config', 'slam_toolbox_foxy.yaml')
     default_nav_params = os.path.join(pkg_custom, 'config', 'nav2_foxy_mapping_params.yaml')
-    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_no_backup.xml')
+    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_and_recovery.xml')
 
     start_driver = LaunchConfiguration('start_driver')
     slam_params_file = LaunchConfiguration('slam_params_file')
@@ -190,7 +190,7 @@ def generate_launch_description():
                 'cmd_vel_out': '/cmd_vel',
                 'scan_topic': scan_topic,
                 'max_vx': 0.30,
-                'min_vx': 0.0,
+                'min_vx': -0.20,
                 'max_vy': 0.12,
                 'max_wz': 0.40,
                 'watchdog_timeout': 0.50,
