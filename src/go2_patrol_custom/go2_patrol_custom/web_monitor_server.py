@@ -19,7 +19,7 @@ import subprocess
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 import zlib
 
 import numpy as np
@@ -49,6 +49,12 @@ except ImportError:
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 _MAX_POST_BYTES = 1024 * 1024  # 1 MB
 _MAP_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+_LOG_TARGETS = ('mapping', 'patrol', 'web_monitor')
+_LOG_DEFAULT_LINES = 200
+_LOG_MIN_LINES = 10
+_LOG_MAX_LINES = 1000
+_LOG_MAX_BYTES = 256 * 1024
+_ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
 
 
 def validate_map_name(raw_name: Any) -> str:
@@ -67,6 +73,168 @@ def validate_map_name(raw_name: Any) -> str:
     if name.lower() == 'stop':
         raise ValueError('Map name cannot be "stop".')
     return name
+
+
+def validate_log_target(raw_target: Any) -> str:
+    """Validate log target against strict whitelist."""
+    if raw_target is None:
+        return 'mapping'
+    if not isinstance(raw_target, str):
+        raise ValueError('Log target must be a string.')
+    if not raw_target.strip():
+        return 'mapping'
+    if raw_target not in _LOG_TARGETS:
+        raise ValueError(
+            'Invalid log target: %r (allowed: %s).' % (raw_target, ', '.join(_LOG_TARGETS))
+        )
+    return raw_target
+
+
+def parse_log_lines(raw_lines: Any) -> int:
+    """Parse and clamp requested log tail line count to [10, 1000]."""
+    if raw_lines is None:
+        return _LOG_DEFAULT_LINES
+    if isinstance(raw_lines, bool):
+        raise ValueError('lines must be an integer, not bool.')
+    if isinstance(raw_lines, str):
+        text = raw_lines.strip()
+        if not text:
+            return _LOG_DEFAULT_LINES
+        try:
+            val = int(text)
+        except ValueError as exc:
+            raise ValueError('Invalid lines value: %r.' % (raw_lines,)) from exc
+    elif isinstance(raw_lines, int):
+        val = raw_lines
+    else:
+        raise ValueError('Invalid lines value: %r.' % (raw_lines,))
+    return max(_LOG_MIN_LINES, min(_LOG_MAX_LINES, val))
+
+
+def read_latest_log_tail(
+    ws_root: Optional[str],
+    target: str,
+    max_lines: int = _LOG_DEFAULT_LINES,
+    client_sig: str = '',
+    max_bytes: int = _LOG_MAX_BYTES,
+) -> Dict[str, Any]:
+    """Read tail lines of the newest log file for a whitelisted target under <ws_root>/logs/."""
+    norm_target = validate_log_target(target)
+    norm_lines = parse_log_lines(max_lines)
+    norm_sig = client_sig.strip() if isinstance(client_sig, str) else ''
+
+    empty_resp: Dict[str, Any] = {
+        'ok': True,
+        'target': norm_target,
+        'exists': False,
+        'unchanged': False,
+        'file': '',
+        'size_bytes': 0,
+        'mtime': 0.0,
+        'sig': '',
+        'lines': [],
+        'truncated': False,
+    }
+
+    if not ws_root:
+        return empty_resp
+    logs_dir = os.path.join(ws_root, 'logs')
+    if not os.path.isdir(logs_dir):
+        return empty_resp
+
+    pattern = re.compile(r'^%s_\d{8}_\d{6}\.log$' % re.escape(norm_target))
+    best_key: Optional[Tuple[int, str]] = None
+    best_entry_path = ''
+    best_name = ''
+    best_stat: Optional[os.stat_result] = None
+
+    try:
+        with os.scandir(logs_dir) as it:
+            for entry in it:
+                if not pattern.match(entry.name):
+                    continue
+                try:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                key = (st.st_mtime_ns, entry.name)
+                if best_key is None or key > best_key:
+                    best_key = key
+                    best_entry_path = entry.path
+                    best_name = entry.name
+                    best_stat = st
+    except FileNotFoundError:
+        return empty_resp
+
+    if best_stat is None:
+        return empty_resp
+
+    sig = '%s:%d:%d' % (best_name, best_stat.st_size, best_stat.st_mtime_ns)
+    if norm_sig and norm_sig == sig:
+        return {
+            'ok': True,
+            'target': norm_target,
+            'exists': True,
+            'unchanged': True,
+            'file': best_name,
+            'size_bytes': best_stat.st_size,
+            'mtime': best_stat.st_mtime,
+            'sig': sig,
+        }
+
+    read_limit = max(1, int(max_bytes))
+    try:
+        with open(best_entry_path, 'rb') as f:
+            fst = os.fstat(f.fileno())
+            size = fst.st_size
+            sig = '%s:%d:%d' % (best_name, size, fst.st_mtime_ns)
+            if norm_sig and norm_sig == sig:
+                return {
+                    'ok': True,
+                    'target': norm_target,
+                    'exists': True,
+                    'unchanged': True,
+                    'file': best_name,
+                    'size_bytes': size,
+                    'mtime': fst.st_mtime,
+                    'sig': sig,
+                }
+            read_size = min(size, read_limit)
+            truncated = read_size < size
+            if read_size > 0:
+                f.seek(size - read_size, os.SEEK_SET)
+                raw = f.read(read_size)
+            else:
+                raw = b''
+    except FileNotFoundError:
+        return empty_resp
+
+    if truncated:
+        nl_idx = raw.find(b'\n')
+        if nl_idx != -1:
+            raw = raw[nl_idx + 1:]
+
+    text = raw.decode('utf-8', errors='replace')
+    text = _ANSI_ESCAPE_RE.sub('', text)
+    lines = text.splitlines()
+    if len(lines) > norm_lines:
+        truncated = True
+        lines = lines[-norm_lines:]
+
+    return {
+        'ok': True,
+        'target': norm_target,
+        'exists': True,
+        'unchanged': False,
+        'file': best_name,
+        'size_bytes': size,
+        'mtime': fst.st_mtime,
+        'sig': sig,
+        'lines': lines,
+        'truncated': truncated,
+    }
 
 
 def _resolve_ws_root(param_val: str) -> Optional[str]:
@@ -806,6 +974,10 @@ class WebMonitorNode(Node):
         self.get_logger().warn('Web emergency STOP triggered: sent stop + zero /cmd_vel_nav.')
         return {'ok': True, 'message': 'emergency stop sent'}
 
+    def get_log_tail(self, target: str, max_lines: int, client_sig: str = '') -> Dict[str, Any]:
+        ws_root = self.ws_root or _resolve_ws_root('')
+        return read_latest_log_tail(ws_root, target, max_lines, client_sig)
+
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
@@ -853,7 +1025,8 @@ def _make_handler(node: WebMonitorNode):
             return parsed, None
 
         def do_GET(self) -> None:
-            path = urlsplit(self.path).path
+            parsed_url = urlsplit(self.path)
+            path = parsed_url.path
 
             if path == '/' or path == '/index.html':
                 html_path = node.index_html_path or _resolve_index_html_path()
@@ -880,6 +1053,23 @@ def _make_handler(node: WebMonitorNode):
 
             if path == '/api/telemetry':
                 self._send_json(200, node.get_telemetry())
+                return
+
+            if path == '/api/logs/tail':
+                qs = parse_qs(parsed_url.query, keep_blank_values=False)
+                raw_target = qs.get('target', ['mapping'])[0]
+                raw_lines = qs.get('lines', ['200'])[0]
+                client_sig = qs.get('sig', [''])[0]
+                try:
+                    target = validate_log_target(raw_target)
+                    lines = parse_log_lines(raw_lines)
+                    payload = node.get_log_tail(target, lines, client_sig)
+                    self._send_json(200, payload)
+                except ValueError as exc:
+                    self._send_json(400, {'ok': False, 'message': str(exc)})
+                except Exception as exc:
+                    node.get_logger().error('GET /api/logs/tail error: %s' % exc)
+                    self._send_json(500, {'ok': False, 'message': str(exc)})
                 return
 
             self._send_json(404, {'ok': False, 'message': 'Not found: %s' % path})
