@@ -1,9 +1,20 @@
 #!/usr/bin/env bash
 # Save current /map from slam_toolbox into maps/<map_name>.{pgm,yaml}.
-# Usage: ./scripts/2_save_map.sh [map_name]
+# Usage: ./scripts/2_save_map.sh [map_name | stop]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if [ "${1:-}" = "stop" ]; then
+  pkill -INT -f "map_saver_cli" 2>/dev/null || true
+  pkill -INT -f "serialize_map" 2>/dev/null || true
+  sleep 0.5
+  pkill -TERM -f "map_saver_cli" 2>/dev/null || true
+  pkill -TERM -f "serialize_map" 2>/dev/null || true
+  echo "[OK] Map saving process stopped."
+  exit 0
+fi
+
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/env_foxy_cyclonedds.sh"
 

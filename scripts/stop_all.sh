@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Safely stop all Go2 mapping / navigation / patrol background processes and send zero velocity.
+# Safely stop all Go2 mapping / navigation / patrol background processes and send zero velocity (leaves web_monitor running independently).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,14 +45,11 @@ stop_pid_file() {
 }
 
 # 1. Pause patrol & stop launch trees cleanly
-stop_pid_file "web_monitor"
-rm -f "${LOG_DIR}/web_monitor.port"
 stop_pid_file "patrol"
 stop_pid_file "mapping"
 
 # 2. Clean up any stray ROS 2 nodes started by this stack
 STRAY_PATTERNS=(
-  "web_monitor_server"
   "map_assets_manager"
   "nav_task_executor"
   "rtk_fix_gate"
@@ -86,4 +83,4 @@ if command -v ros2 >/dev/null 2>&1; then
     >/dev/null 2>&1 || true
 fi
 
-echo "[OK] All Go2 mapping/patrol processes stopped."
+echo "[OK] All Go2 mapping/patrol processes stopped (web_monitor untouched)."

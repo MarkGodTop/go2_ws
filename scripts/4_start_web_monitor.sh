@@ -3,7 +3,7 @@
 # Does not interrupt running mapping or navigation stacks when started or stopped.
 #
 # Usage:
-#   ./scripts/4_start_web_monitor.sh               # start on default port 8765
+#   ./scripts/4_start_web_monitor.sh               # start on default port 8766
 #   ./scripts/4_start_web_monitor.sh 9000          # start on port 9000
 #   ./scripts/4_start_web_monitor.sh start 9000    # start on port 9000
 #   ./scripts/4_start_web_monitor.sh stop          # stop only web_monitor_server
@@ -17,7 +17,7 @@ PID_FILE="${LOG_DIR}/web_monitor.pid"
 PORT_FILE="${LOG_DIR}/web_monitor.port"
 
 ACTION="start"
-PORT="8765"
+PORT="8766"
 
 if [ "$#" -ge 1 ]; then
   case "$1" in
@@ -78,7 +78,7 @@ is_running() {
 if [ "${ACTION}" = "status" ]; then
   if is_running; then
     PID="$(cat "${PID_FILE}")"
-    ACTIVE_PORT="$(cat "${PORT_FILE}" 2>/dev/null || echo 8765)"
+    ACTIVE_PORT="$(cat "${PORT_FILE}" 2>/dev/null || echo 8766)"
     echo "[RUNNING] web_monitor_server is running (PID: ${PID}, Port: ${ACTIVE_PORT})"
     print_access_urls "${ACTIVE_PORT}"
   else

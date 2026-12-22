@@ -79,6 +79,7 @@ class NavTaskExecutor(Node):
         self.active_task_id: str = ''
         self.active_waypoint_name: str = ''
         self.active_target_xy: Optional[tuple] = None
+        self.active_frame_id: str = self.frame_id
         self.active_timeout_sec: float = self.default_timeout_sec
         self.task_start_mono: float = 0.0
         self.last_status_pub_mono: float = 0.0
@@ -134,6 +135,7 @@ class NavTaskExecutor(Node):
         self.active_task_id = ''
         self.active_waypoint_name = ''
         self.active_target_xy = None
+        self.active_frame_id = self.frame_id
         self.goal_handle = None
         self.distance_remaining = 0.0
 
@@ -146,21 +148,37 @@ class NavTaskExecutor(Node):
             except Exception as exc:
                 self.get_logger().warn('Cancel Nav2 goal warning: %s' % exc)
 
-    def _build_goal(self, wp: Dict[str, Any]) -> NavigateToPose.Goal:
+    def _build_goal(self, tx: float, ty: float, yaw: float, frame_id: str) -> NavigateToPose.Goal:
         goal = NavigateToPose.Goal()
         pose = PoseStamped()
-        pose.header.frame_id = self.frame_id
+        pose.header.frame_id = frame_id
         pose.header.stamp = self.get_clock().now().to_msg()
-        pose.pose.position.x = float(wp['x'])
-        pose.pose.position.y = float(wp['y'])
+        pose.pose.position.x = float(tx)
+        pose.pose.position.y = float(ty)
         pose.pose.position.z = 0.0
-        yaw = float(wp.get('yaw', 0.0))
         pose.pose.orientation.x = 0.0
         pose.pose.orientation.y = 0.0
-        pose.pose.orientation.z = math.sin(yaw * 0.5)
-        pose.pose.orientation.w = math.cos(yaw * 0.5)
+        pose.pose.orientation.z = math.sin(float(yaw) * 0.5)
+        pose.pose.orientation.w = math.cos(float(yaw) * 0.5)
         goal.pose = pose
         return goal
+
+    @staticmethod
+    def _parse_finite_float(raw: Any) -> Optional[float]:
+        if isinstance(raw, bool):
+            return None
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            return None
+        return val if math.isfinite(val) else None
+
+    def _parse_timeout_sec(self, payload: Dict[str, Any]) -> float:
+        raw_timeout = payload.get('timeout_sec', self.default_timeout_sec)
+        val = self._parse_finite_float(raw_timeout)
+        if val is None or val <= 0.0:
+            return self.default_timeout_sec
+        return val
 
     # ------------------------------------------------------------------
     # Asset subscriptions
@@ -188,7 +206,11 @@ class NavTaskExecutor(Node):
             self.get_logger().warn('Failed to parse /keepout/zones: %s' % exc)
             return
 
-        if self.phase in ('WAITING_ACCEPT', 'RUNNING') and self.active_target_xy is not None:
+        if (
+            self.phase in ('WAITING_ACCEPT', 'RUNNING')
+            and self.active_target_xy is not None
+            and self.active_frame_id == self.frame_id
+        ):
             tx, ty = self.active_target_xy
             hit_zone_id = point_in_any_zone(tx, ty, self.keepout_zones)
             if hit_zone_id is not None:
@@ -227,6 +249,8 @@ class NavTaskExecutor(Node):
         cmd = str(payload.get('cmd', '')).strip().lower()
         if cmd == 'goto':
             self._handle_goto(payload)
+        elif cmd == 'goto_pose':
+            self._handle_goto_pose(payload)
         elif cmd == 'cancel':
             self._handle_cancel(payload)
         elif cmd == 'stop':
@@ -234,21 +258,100 @@ class NavTaskExecutor(Node):
         else:
             self.get_logger().warn('Unsupported /nav/task_cmd cmd=%s' % cmd)
 
+    def _dispatch_goal(
+        self,
+        task_id: str,
+        label: str,
+        tx: float,
+        ty: float,
+        yaw: float,
+        timeout_sec: float,
+        frame_id: str,
+    ) -> None:
+        # 1. Validate target is outside all keepout zones (in map frame)
+        if frame_id == self.frame_id and self.keepout_zones:
+            hit_zone_id = point_in_any_zone(tx, ty, self.keepout_zones)
+            if hit_zone_id is not None:
+                self.get_logger().warn(
+                    'Task %s failed: target %s (%.2f, %.2f) is inside keepout zone %s.'
+                    % (task_id, label, tx, ty, hit_zone_id)
+                )
+                self._publish_status(
+                    task_id=task_id,
+                    waypoint_name=label,
+                    state='FAILED',
+                    reason='GOAL_IN_KEEPOUT',
+                    distance_remaining=0.0,
+                    elapsed_sec=0.0,
+                )
+                return
+
+        # 2. Preempt any currently running task
+        if self.phase in ('WAITING_ACCEPT', 'RUNNING'):
+            old_task_id = self.active_task_id
+            old_wp_name = self.active_waypoint_name
+            old_elapsed = time.monotonic() - self.task_start_mono
+            old_dist = self.distance_remaining
+            self.get_logger().info(
+                'Preempting active task %s (%s) with new task %s (%s).'
+                % (old_task_id, old_wp_name, task_id, label)
+            )
+            self.goal_seq += 1
+            self._cancel_active_goal_handle()
+            self._clear_active_task()
+            self._publish_status(
+                task_id=old_task_id,
+                waypoint_name=old_wp_name,
+                state='CANCELED',
+                reason='PREEMPTED',
+                distance_remaining=old_dist,
+                elapsed_sec=old_elapsed,
+            )
+
+        # 3. Check Nav2 action server availability
+        if not self.action_client.wait_for_server(timeout_sec=0.5):
+            self.get_logger().error('Task %s failed: Nav2 action server unavailable.' % task_id)
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=label,
+                state='FAILED',
+                reason='NAV2_UNAVAILABLE',
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        # 4. Send Nav2 goal asynchronously
+        self.goal_seq += 1
+        seq = self.goal_seq
+        self.phase = 'WAITING_ACCEPT'
+        self.active_task_id = task_id
+        self.active_waypoint_name = label
+        self.active_target_xy = (tx, ty)
+        self.active_frame_id = frame_id
+        self.active_timeout_sec = timeout_sec
+        self.task_start_mono = time.monotonic()
+        self.distance_remaining = 0.0
+        self.goal_handle = None
+
+        goal_msg = self._build_goal(tx, ty, yaw, frame_id)
+        send_future = self.action_client.send_goal_async(
+            goal_msg,
+            feedback_callback=functools.partial(self._on_feedback, seq),
+        )
+        send_future.add_done_callback(functools.partial(self._on_goal_response, seq))
+
+        self.get_logger().info(
+            'Dispatched task %s -> %s (%.2f, %.2f, yaw=%.2f, frame=%s, timeout=%.1fs)'
+            % (task_id, label, tx, ty, yaw, frame_id, timeout_sec)
+        )
+
     def _handle_goto(self, payload: Dict[str, Any]) -> None:
         task_id = str(payload.get('task_id', '')).strip()
         wp_name = str(payload.get('waypoint_name', '')).strip()
+        timeout_sec = self._parse_timeout_sec(payload)
 
-        raw_timeout = payload.get('timeout_sec', self.default_timeout_sec)
-        try:
-            if isinstance(raw_timeout, bool):
-                raise ValueError('timeout_sec must be numeric')
-            timeout_sec = float(raw_timeout)
-            if not math.isfinite(timeout_sec) or timeout_sec <= 0.0:
-                timeout_sec = self.default_timeout_sec
-        except (TypeError, ValueError):
-            timeout_sec = self.default_timeout_sec
-
-        # 1. Validate waypoint existence
+        # Validate waypoint existence
         wp = self.waypoints_by_name.get(wp_name)
         if wp is None:
             self.get_logger().warn('Task %s failed: waypoint %s not found.' % (task_id, wp_name))
@@ -264,81 +367,60 @@ class NavTaskExecutor(Node):
 
         tx = float(wp['x'])
         ty = float(wp['y'])
-
-        # 2. Validate waypoint is outside all keepout zones
-        hit_zone_id = point_in_any_zone(tx, ty, self.keepout_zones)
-        if hit_zone_id is not None:
-            self.get_logger().warn(
-                'Task %s failed: waypoint %s (%.2f, %.2f) is inside keepout zone %s.'
-                % (task_id, wp_name, tx, ty, hit_zone_id)
-            )
-            self._publish_status(
-                task_id=task_id,
-                waypoint_name=wp_name,
-                state='FAILED',
-                reason='GOAL_IN_KEEPOUT',
-                distance_remaining=0.0,
-                elapsed_sec=0.0,
-            )
-            return
-
-        # 3. Preempt any currently running task
-        if self.phase in ('WAITING_ACCEPT', 'RUNNING'):
-            old_task_id = self.active_task_id
-            old_wp_name = self.active_waypoint_name
-            old_elapsed = time.monotonic() - self.task_start_mono
-            old_dist = self.distance_remaining
-            self.get_logger().info(
-                'Preempting active task %s (%s) with new task %s (%s).'
-                % (old_task_id, old_wp_name, task_id, wp_name)
-            )
-            self.goal_seq += 1
-            self._cancel_active_goal_handle()
-            self._clear_active_task()
-            self._publish_status(
-                task_id=old_task_id,
-                waypoint_name=old_wp_name,
-                state='CANCELED',
-                reason='PREEMPTED',
-                distance_remaining=old_dist,
-                elapsed_sec=old_elapsed,
-            )
-
-        # 4. Check Nav2 action server availability
-        if not self.action_client.wait_for_server(timeout_sec=0.5):
-            self.get_logger().error('Task %s failed: Nav2 action server unavailable.' % task_id)
-            self._publish_status(
-                task_id=task_id,
-                waypoint_name=wp_name,
-                state='FAILED',
-                reason='NAV2_UNAVAILABLE',
-                distance_remaining=0.0,
-                elapsed_sec=0.0,
-            )
-            return
-
-        # 5. Send Nav2 goal asynchronously
-        self.goal_seq += 1
-        seq = self.goal_seq
-        self.phase = 'WAITING_ACCEPT'
-        self.active_task_id = task_id
-        self.active_waypoint_name = wp_name
-        self.active_target_xy = (tx, ty)
-        self.active_timeout_sec = timeout_sec
-        self.task_start_mono = time.monotonic()
-        self.distance_remaining = 0.0
-        self.goal_handle = None
-
-        goal_msg = self._build_goal(wp)
-        send_future = self.action_client.send_goal_async(
-            goal_msg,
-            feedback_callback=functools.partial(self._on_feedback, seq),
+        yaw = float(wp.get('yaw', 0.0))
+        self._dispatch_goal(
+            task_id=task_id,
+            label=wp_name,
+            tx=tx,
+            ty=ty,
+            yaw=yaw,
+            timeout_sec=timeout_sec,
+            frame_id=self.frame_id,
         )
-        send_future.add_done_callback(functools.partial(self._on_goal_response, seq))
 
-        self.get_logger().info(
-            'Dispatched task %s -> waypoint %s (%.2f, %.2f, timeout=%.1fs)'
-            % (task_id, wp_name, tx, ty, timeout_sec)
+    def _handle_goto_pose(self, payload: Dict[str, Any]) -> None:
+        task_id = str(payload.get('task_id', '')).strip() or ('pose_%d' % int(time.time() * 1000))
+        raw_label = str(payload.get('label', '')).strip()
+
+        if 'x' not in payload or 'y' not in payload:
+            self.get_logger().warn('Task %s failed: goto_pose missing x or y.' % task_id)
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=raw_label,
+                state='FAILED',
+                reason='INVALID_POSE',
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        tx = self._parse_finite_float(payload.get('x'))
+        ty = self._parse_finite_float(payload.get('y'))
+        yaw = self._parse_finite_float(payload.get('yaw', 0.0))
+        if tx is None or ty is None or yaw is None:
+            self.get_logger().warn('Task %s failed: goto_pose has invalid x/y/yaw.' % task_id)
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=raw_label,
+                state='FAILED',
+                reason='INVALID_POSE',
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        frame_id = str(payload.get('frame_id', self.frame_id)).strip() or self.frame_id
+        label = raw_label or ('(%.2f, %.2f)' % (tx, ty))
+        timeout_sec = self._parse_timeout_sec(payload)
+
+        self._dispatch_goal(
+            task_id=task_id,
+            label=label,
+            tx=tx,
+            ty=ty,
+            yaw=yaw,
+            timeout_sec=timeout_sec,
+            frame_id=frame_id,
         )
 
     def _handle_cancel(self, payload: Dict[str, Any]) -> None:

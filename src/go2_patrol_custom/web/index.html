@@ -572,15 +572,17 @@
         <div class="floating-toolbar">
           <div class="tool-group" role="group" aria-label="交互模式">
             <button class="btn mode-btn active" data-mode="view">浏览</button>
+            <button id="btnModeGotoPose" class="btn mode-btn" data-mode="goto_pose">指点前往</button>
             <button class="btn mode-btn" data-mode="init_pose">标定初始位姿</button>
-            <button class="btn mode-btn" data-mode="add_wp">添加点位</button>
-            <button class="btn mode-btn" data-mode="draw_zone">绘制禁行区</button>
+            <button id="btnModeAddWp" class="btn mode-btn" data-mode="add_wp">添加点位</button>
+            <button id="btnModeDrawZone" class="btn mode-btn" data-mode="draw_zone">绘制禁行区</button>
           </div>
 
           <div class="tool-group">
             <button id="btnResetView" class="btn" title="快捷键 R">居中复位 (R)</button>
             <button id="btnFollowRobot" class="btn">跟随狗: 关</button>
             <button id="btnClearTrail" class="btn">清空轨迹</button>
+            <button id="btnSaveMap" class="btn success" style="display:none;">保存地图</button>
           </div>
 
           <div class="tool-group">
@@ -652,6 +654,10 @@
       const btnFollowRobot = document.getElementById('btnFollowRobot');
       const btnSaveCurrentPose = document.getElementById('btnSaveCurrentPose');
       const btnClearKeepout = document.getElementById('btnClearKeepout');
+      const btnModeGotoPose = document.getElementById('btnModeGotoPose');
+      const btnModeAddWp = document.getElementById('btnModeAddWp');
+      const btnModeDrawZone = document.getElementById('btnModeDrawZone');
+      const btnSaveMap = document.getElementById('btnSaveMap');
 
       const layerChecks = {
         scan: document.getElementById('chkScan'),
@@ -686,6 +692,11 @@
 
       let dragPoseStart = null; // {wx, wy}
       let dragPoseEnd = null;   // {wx, wy}
+      let dragStartSx = 0;
+      let dragStartSy = 0;
+      let tempGoal = null;      // {taskId, x, y, yaw, sentAt}
+      let savingMapLocal = false;
+      let lastMapName = 'patrol_map';
       let draftZonePoints = []; // [[wx, wy], ...]
       let hoverWorld = null;    // {wx, wy}
       let hoveredZoneId = null;
@@ -986,10 +997,38 @@
         const caps = telemetry.capabilities || {};
         const assetsOnline = Boolean(caps.assets_manager_online);
         const executorOnline = Boolean(caps.task_executor_online);
-        const isNavMode = assetsOnline || executorOnline;
+        const slamOnline = Boolean(caps.slam_online);
+        const mapSaving = savingMapLocal || Boolean(caps.map_saving);
 
-        badgeMode.textContent = isNavMode ? '导航控制' : '纯建图';
-        badgeMode.className = 'badge ' + (isNavMode ? 'ok' : 'info');
+        if (assetsOnline) {
+          badgeMode.textContent = '导航控制';
+          badgeMode.className = 'badge ok';
+        } else if (executorOnline) {
+          badgeMode.textContent = '打点建图';
+          badgeMode.className = 'badge ok';
+        } else {
+          badgeMode.textContent = '纯建图';
+          badgeMode.className = 'badge info';
+        }
+
+        btnModeGotoPose.disabled = !executorOnline;
+        if (!executorOnline && mode === 'goto_pose') {
+          setMode('view');
+        }
+        btnModeAddWp.disabled = !assetsOnline;
+        btnModeDrawZone.disabled = !assetsOnline;
+        if (!assetsOnline && (mode === 'add_wp' || mode === 'draw_zone')) {
+          setMode('view');
+        }
+
+        if (assetsOnline) {
+          btnSaveMap.style.display = 'none';
+        } else {
+          btnSaveMap.style.display = 'inline-flex';
+          btnSaveMap.disabled = !isOnline || mapSaving || !slamOnline;
+          btnSaveMap.textContent = mapSaving ? '保存中...' : '保存地图';
+          btnSaveMap.title = !slamOnline ? '未检测到 slam_toolbox 节点' : '调用 scripts/2_save_map.sh 保存当前地图';
+        }
 
         // Frame & pose badges
         const pose = telemetry.pose || {};
@@ -1040,6 +1079,13 @@
           else if (state === 'FAILED') badgeTask.className = 'badge err';
           else if (state === 'CANCELED') badgeTask.className = 'badge warn';
           else badgeTask.className = 'badge';
+
+          if (tempGoal) {
+            const matchesTask = String(ts.task_id || '') === String(tempGoal.taskId || '');
+            if (matchesTask || (Date.now() - tempGoal.sentAt > 2000)) {
+              tempGoal = null;
+            }
+          }
         }
 
         // Safety & RTK
@@ -1059,6 +1105,11 @@
 
         // Assets availability UI
         assetsOfflineHint.style.display = assetsOnline ? 'none' : 'block';
+        if (!assetsOnline) {
+          assetsOfflineHint.textContent = executorOnline
+            ? '当前为打点建图模式（点位库与禁行区已禁用）。请使用上方“指点前往”在地图上单击或拖拽引导避障建图，完成后点击“保存地图”。'
+            : '当前为纯建图模式（未检测到 map_assets_manager / nav_task_executor），启动导航栈后可用。';
+        }
         sectionWaypoints.classList.toggle('dimmed', !assetsOnline);
         sectionKeepout.classList.toggle('dimmed', !assetsOnline);
         btnSaveCurrentPose.disabled = !assetsOnline || !pose.valid;
@@ -1388,13 +1439,49 @@
           }
         }
 
-        // 9. Interactive pose drag preview (init_pose / add_wp)
-        if (dragPoseStart && dragPoseEnd && (mode === 'init_pose' || mode === 'add_wp')) {
+        // 8.5 Temporary click-to-go target (goto_pose)
+        if (tempGoal) {
+          const [tsx, tsy] = worldToScreen(tempGoal.x, tempGoal.y);
+          ctx.save();
+          ctx.strokeStyle = '#22c55e';
+          ctx.lineWidth = 2;
+          ctx.setLineDash([5, 4]);
+          ctx.beginPath();
+          ctx.arc(tsx, tsy, 10, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+
+          drawArrow(tsx, tsy, tempGoal.yaw, 24, '#22c55e');
+
+          ctx.save();
+          const tLabel = '目标 (' + tempGoal.x.toFixed(2) + ', ' + tempGoal.y.toFixed(2) + ')';
+          ctx.font = 'bold 12px sans-serif';
+          const tw = ctx.measureText(tLabel).width;
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+          ctx.fillRect(tsx + 12, tsy - 10, tw + 10, 18);
+          ctx.strokeStyle = '#22c55e';
+          ctx.lineWidth = 1;
+          ctx.strokeRect(tsx + 12, tsy - 10, tw + 10, 18);
+          ctx.fillStyle = '#bbf7d0';
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(tLabel, tsx + 17, tsy - 1);
+          ctx.restore();
+        }
+
+        // 9. Interactive pose drag preview (init_pose / add_wp / goto_pose)
+        if (dragPoseStart && dragPoseEnd && (mode === 'init_pose' || mode === 'add_wp' || mode === 'goto_pose')) {
           const [sx, sy] = worldToScreen(dragPoseStart.wx, dragPoseStart.wy);
           const dx = dragPoseEnd.wx - dragPoseStart.wx;
           const dy = dragPoseEnd.wy - dragPoseStart.wy;
-          const yaw = (Math.hypot(dx, dy) > 0.02) ? Math.atan2(dy, dx) : 0.0;
-          const col = mode === 'init_pose' ? '#f59e0b' : '#38bdf8';
+          let yaw = (Math.hypot(dx, dy) > 0.02) ? Math.atan2(dy, dx) : 0.0;
+          if (mode === 'goto_pose' && Math.hypot(dx * scale, dy * scale) < 12 && telemetry && telemetry.pose && telemetry.pose.valid) {
+            const pdx = dragPoseStart.wx - Number(telemetry.pose.x || 0);
+            const pdy = dragPoseStart.wy - Number(telemetry.pose.y || 0);
+            yaw = (Math.hypot(pdx, pdy) > 0.05) ? Math.atan2(pdy, pdx) : Number(telemetry.pose.yaw || 0);
+          }
+          const col = mode === 'init_pose' ? '#f59e0b' : (mode === 'goto_pose' ? '#22c55e' : '#38bdf8');
           drawArrow(sx, sy, yaw, Math.max(28, Math.hypot(dx, dy) * scale), col);
           ctx.save();
           ctx.fillStyle = col;
@@ -1476,9 +1563,11 @@
             btnFollowRobot.textContent = '跟随狗: 关';
             btnFollowRobot.classList.remove('active');
           }
-        } else if (mode === 'init_pose' || mode === 'add_wp') {
+        } else if (mode === 'init_pose' || mode === 'add_wp' || mode === 'goto_pose') {
           dragPoseStart = { wx: wx, wy: wy };
           dragPoseEnd = { wx: wx, wy: wy };
+          dragStartSx = sx;
+          dragStartSy = sy;
         } else if (mode === 'draw_zone') {
           draftZonePoints.push([Number(wx.toFixed(3)), Number(wy.toFixed(3))]);
           updateDrawSubbar();
@@ -1497,7 +1586,7 @@
           if (Math.hypot(dx, dy) > 3) pointerMoved = true;
           panX = panOriginX + dx;
           panY = panOriginY + dy;
-        } else if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp')) {
+        } else if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp' || mode === 'goto_pose')) {
           dragPoseEnd = { wx: wx, wy: wy };
         }
       });
@@ -1519,15 +1608,45 @@
           return;
         }
 
-        if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp')) {
+        if (dragPoseStart && (mode === 'init_pose' || mode === 'add_wp' || mode === 'goto_pose')) {
           const start = dragPoseStart;
           const dx = wx - start.wx;
           const dy = wy - start.wy;
-          const yaw = (Math.hypot(dx, dy) > 0.03) ? Math.atan2(dy, dx) : 0.0;
+          const screenDist = Math.hypot(sx - dragStartSx, sy - dragStartSy);
           dragPoseStart = null;
           dragPoseEnd = null;
 
-          if (mode === 'init_pose') {
+          if (mode === 'goto_pose') {
+            let yaw = 0.0;
+            if (screenDist >= 12) {
+              yaw = Math.atan2(dy, dx);
+            } else if (telemetry && telemetry.pose && telemetry.pose.valid) {
+              const pdx = start.wx - Number(telemetry.pose.x || 0);
+              const pdy = start.wy - Number(telemetry.pose.y || 0);
+              yaw = (Math.hypot(pdx, pdy) > 0.05) ? Math.atan2(pdy, pdx) : Number(telemetry.pose.yaw || 0);
+            }
+            const tx = Number(start.wx.toFixed(4));
+            const ty = Number(start.wy.toFixed(4));
+            const tyaw = Number(yaw.toFixed(4));
+            const res = await apiPost('/api/nav/goto_pose', {
+              x: tx,
+              y: ty,
+              yaw: tyaw,
+              frame_id: 'map',
+              timeout_sec: getTimeoutSec(),
+            });
+            if (res) {
+              tempGoal = {
+                taskId: String(res.task_id || ''),
+                x: tx,
+                y: ty,
+                yaw: tyaw,
+                sentAt: Date.now(),
+              };
+              showToast('已指点前往 (' + tx.toFixed(2) + ', ' + ty.toFixed(2) + ', yaw=' + tyaw.toFixed(2) + ')', true);
+            }
+          } else if (mode === 'init_pose') {
+            const yaw = (Math.hypot(dx, dy) > 0.03) ? Math.atan2(dy, dx) : 0.0;
             const res = await apiPost('/api/initial_pose', {
               x: Number(start.wx.toFixed(4)),
               y: Number(start.wy.toFixed(4)),
@@ -1542,6 +1661,7 @@
               setMode('view');
             }
           } else if (mode === 'add_wp') {
+            const yaw = (Math.hypot(dx, dy) > 0.03) ? Math.atan2(dy, dx) : 0.0;
             const defaultName = suggestNextWaypointName();
             const wpName = window.prompt('请输入点位名称:', defaultName);
             if (wpName && wpName.trim()) {
@@ -1600,14 +1720,44 @@
       });
 
       document.getElementById('btnEstop').addEventListener('click', async function () {
+        tempGoal = null;
         const res = await apiPost('/api/nav/stop', {});
         if (res) showToast('已触发急停 STOP（已取消目标并下发零速度）', true);
       });
 
       document.getElementById('btnCancelTask').addEventListener('click', async function () {
+        tempGoal = null;
         const tid = (telemetry && telemetry.task_status) ? telemetry.task_status.task_id : '';
         const res = await apiPost('/api/nav/cancel', { task_id: tid || '' });
         if (res) showToast('已发送取消任务指令', true);
+      });
+
+      btnSaveMap.addEventListener('click', async function () {
+        const raw = window.prompt(
+          '请输入要保存的地图名称（仅支持字母、数字、下划线、连字符，不能为 stop）：',
+          lastMapName || 'patrol_map'
+        );
+        if (raw === null) return;
+        const name = raw.trim();
+        if (!/^[A-Za-z0-9_-]{1,64}$/.test(name) || name.toLowerCase() === 'stop') {
+          showToast('地图名非法：仅支持 1-64 位字母、数字、下划线或连字符，且不能为 stop', false);
+          return;
+        }
+        lastMapName = name;
+        savingMapLocal = true;
+        updateStatusUI();
+        try {
+          const res = await apiPost('/api/map/save', { name: name });
+          if (res) {
+            const filesText = (Array.isArray(res.files) && res.files.length)
+              ? (' (' + res.files.join(', ') + ')')
+              : '';
+            showToast('地图保存成功: ' + (res.map_name || name) + filesText, true);
+          }
+        } finally {
+          savingMapLocal = false;
+          updateStatusUI();
+        }
       });
 
       btnSaveCurrentPose.addEventListener('click', async function () {

@@ -12,8 +12,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
+import re
 import signal
 import struct
+import subprocess
 import threading
 import time
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
@@ -46,6 +48,50 @@ except ImportError:
 
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 _MAX_POST_BYTES = 1024 * 1024  # 1 MB
+_MAP_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+
+
+def validate_map_name(raw_name: Any) -> str:
+    """Validate map name for scripts/2_save_map.sh (safe filename, never 'stop')."""
+    if raw_name is None:
+        return 'patrol_map'
+    if not isinstance(raw_name, str):
+        raise ValueError('Map name must be a string.')
+    name = raw_name.strip()
+    if not name:
+        return 'patrol_map'
+    if not _MAP_NAME_RE.match(name):
+        raise ValueError(
+            'Invalid map name: only 1-64 letters, digits, underscores, and hyphens are allowed.'
+        )
+    if name.lower() == 'stop':
+        raise ValueError('Map name cannot be "stop".')
+    return name
+
+
+def _resolve_ws_root(param_val: str) -> Optional[str]:
+    """Resolve workspace root containing scripts/2_save_map.sh."""
+    candidate = str(param_val or '').strip()
+    if candidate:
+        return os.path.abspath(candidate)
+
+    env_root = os.environ.get('GO2_WS_ROOT', '').strip()
+    if env_root:
+        return os.path.abspath(env_root)
+
+    cur = os.path.dirname(os.path.realpath(__file__))
+    for _ in range(7):
+        if os.path.isfile(os.path.join(cur, 'scripts', '2_save_map.sh')):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+
+    cwd = os.getcwd()
+    if os.path.isfile(os.path.join(cwd, 'scripts', '2_save_map.sh')):
+        return cwd
+    return None
 
 
 def _png_chunk(chunk_type: bytes, chunk_data: bytes) -> bytes:
@@ -147,6 +193,7 @@ class WebMonitorNode(Node):
         self.declare_parameter('max_scan_points', 360)
         self.declare_parameter('max_trail_points', 600)
         self.declare_parameter('trail_min_dist', 0.08)
+        self.declare_parameter('ws_root', '')
 
         self.host: str = str(self.get_parameter('host').value).strip() or '0.0.0.0'
         self.port: int = int(self.get_parameter('port').value)
@@ -159,8 +206,10 @@ class WebMonitorNode(Node):
         self.max_scan_points: int = max(30, int(self.get_parameter('max_scan_points').value))
         self.max_trail_points: int = max(10, int(self.get_parameter('max_trail_points').value))
         self.trail_min_dist: float = max(0.01, float(self.get_parameter('trail_min_dist').value))
+        self.ws_root: Optional[str] = _resolve_ws_root(str(self.get_parameter('ws_root').value))
 
         self._lock = threading.Lock()
+        self._map_save_lock = threading.Lock()
         self._map_version: int = 0
         self._map_png_bytes: Optional[bytes] = None
         self._map_meta: Optional[Dict[str, Any]] = None
@@ -461,6 +510,12 @@ class WebMonitorNode(Node):
         now_mono = time.monotonic()
         assets_online = self.count_subscribers('/waypoints/cmd') > 0
         executor_online = self.count_subscribers('/nav/task_cmd') > 0
+        slam_online = False
+        try:
+            slam_online = any(n.lstrip('/') == 'slam_toolbox' for n in self.get_node_names())
+        except Exception:
+            slam_online = False
+        map_saving = bool(self._map_save_lock.locked())
 
         with self._lock:
             cutoff = now_mono - 2.0
@@ -513,6 +568,8 @@ class WebMonitorNode(Node):
                 'capabilities': {
                     'assets_manager_online': assets_online,
                     'task_executor_online': executor_online,
+                    'slam_online': slam_online,
+                    'map_saving': map_saving,
                 },
             }
 
@@ -646,6 +703,95 @@ class WebMonitorNode(Node):
         )
         return {'ok': True, 'task_id': task_id, 'message': 'goto dispatched'}
 
+    def publish_nav_goto_pose(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        x = _parse_finite_float(data.get('x'), 'x')
+        y = _parse_finite_float(data.get('y'), 'y')
+        yaw = _parse_finite_float(data.get('yaw', 0.0), 'yaw')
+        frame_id = str(data.get('frame_id', self.map_frame)).strip() or self.map_frame
+        label = str(data.get('label', '')).strip() or ('(%.2f, %.2f)' % (x, y))
+        task_id = str(data.get('task_id', '')).strip() or (
+            'web_pose_%d' % int(time.time() * 1000)
+        )
+        timeout_sec = _parse_finite_float(data.get('timeout_sec', 60.0), 'timeout_sec')
+        if timeout_sec <= 0.0:
+            raise ValueError('timeout_sec must be > 0.')
+
+        self._publish_json_str(
+            self.task_cmd_pub,
+            {
+                'cmd': 'goto_pose',
+                'task_id': task_id,
+                'x': x,
+                'y': y,
+                'yaw': yaw,
+                'frame_id': frame_id,
+                'label': label,
+                'timeout_sec': timeout_sec,
+            },
+        )
+        return {'ok': True, 'task_id': task_id, 'message': 'goto_pose dispatched'}
+
+    def save_map(self, data: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        try:
+            map_name = validate_map_name(data.get('name'))
+        except ValueError as exc:
+            return 400, {'ok': False, 'message': str(exc)}
+
+        if not self._map_save_lock.acquire(blocking=False):
+            return 409, {'ok': False, 'message': '地图正在保存中，请稍候'}
+
+        try:
+            ws_root = self.ws_root or _resolve_ws_root('')
+            script_path = os.path.join(ws_root, 'scripts', '2_save_map.sh') if ws_root else ''
+            if not ws_root or not os.path.isfile(script_path):
+                return 500, {'ok': False, 'message': 'scripts/2_save_map.sh not found'}
+
+            try:
+                proc = subprocess.run(
+                    ['bash', script_path, map_name],
+                    cwd=ws_root,
+                    capture_output=True,
+                    text=True,
+                    timeout=30.0,
+                )
+            except subprocess.TimeoutExpired:
+                return 504, {
+                    'ok': False,
+                    'message': '保存地图超时 (>30s)，请检查 slam_toolbox 是否正常运行',
+                }
+
+            if proc.returncode != 0:
+                detail = ((proc.stderr or '') + '\n' + (proc.stdout or '')).strip()
+                if len(detail) > 300:
+                    detail = detail[-300:]
+                return 500, {
+                    'ok': False,
+                    'message': '保存地图失败 (exit=%d): %s' % (proc.returncode, detail or 'unknown error'),
+                }
+
+            maps_dir = os.path.join(ws_root, 'maps')
+            prefix = map_name + '.'
+            files = (
+                sorted(fn for fn in os.listdir(maps_dir) if fn.startswith(prefix))
+                if os.path.isdir(maps_dir)
+                else []
+            )
+            if (map_name + '.yaml') not in files or (map_name + '.pgm') not in files:
+                return 500, {
+                    'ok': False,
+                    'message': '保存脚本返回成功但缺少 %s.yaml 或 %s.pgm' % (map_name, map_name),
+                }
+
+            self.get_logger().info('Web map saved: %s (%s)' % (map_name, ', '.join(files)))
+            return 200, {
+                'ok': True,
+                'map_name': map_name,
+                'files': files,
+                'message': 'map saved',
+            }
+        finally:
+            self._map_save_lock.release()
+
     def publish_nav_cancel(self, data: Dict[str, Any]) -> Dict[str, Any]:
         task_id = str(data.get('task_id', '')).strip()
         payload: Dict[str, Any] = {'cmd': 'cancel'}
@@ -745,6 +891,7 @@ def _make_handler(node: WebMonitorNode):
                 '/api/keepout/clear',
                 '/api/nav/cancel',
                 '/api/nav/stop',
+                '/api/map/save',
             )
             data, err = self._read_json_body(allow_empty=allow_empty)
             if err is not None or data is None:
@@ -768,10 +915,16 @@ def _make_handler(node: WebMonitorNode):
                     res = node.publish_keepout_clear()
                 elif path == '/api/nav/goto':
                     res = node.publish_nav_goto(data)
+                elif path == '/api/nav/goto_pose':
+                    res = node.publish_nav_goto_pose(data)
                 elif path == '/api/nav/cancel':
                     res = node.publish_nav_cancel(data)
                 elif path == '/api/nav/stop':
                     res = node.publish_nav_stop()
+                elif path == '/api/map/save':
+                    code, res = node.save_map(data)
+                    self._send_json(code, res)
+                    return
                 else:
                     self._send_json(404, {'ok': False, 'message': 'Not found: %s' % path})
                     return
