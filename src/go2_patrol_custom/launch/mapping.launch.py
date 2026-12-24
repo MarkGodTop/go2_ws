@@ -192,7 +192,7 @@ def generate_launch_description():
                 'max_vx': 0.30,
                 'min_vx': -0.20,
                 'max_vy': 0.12,
-                'max_wz': 0.40,
+                'max_wz': 0.60,
                 'watchdog_timeout': 0.50,
                 'front_stop_distance': 0.45,
                 'full_stop_distance': 0.30,
