@@ -495,6 +495,96 @@
       border: 1px solid rgba(239, 68, 68, 0.65);
       color: #fca5a5;
     }
+
+    /* Collapsible Log Drawer */
+    .log-drawer {
+      display: none;
+    }
+
+    .log-drawer.open {
+      display: flex;
+      flex-direction: column;
+      height: 240px;
+      max-height: 36vh;
+      min-height: 140px;
+      background: var(--bg-panel);
+      border-top: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+
+    .log-drawer-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 6px 10px;
+      border-bottom: 1px solid var(--border);
+    }
+
+    .log-drawer-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      min-width: 0;
+    }
+
+    .log-select,
+    .log-input {
+      padding: 4px 6px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--bg-app);
+      color: var(--text-main);
+      font-size: 12px;
+    }
+
+    .log-input {
+      width: 150px;
+    }
+
+    .log-meta {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 360px;
+    }
+
+    .log-body {
+      flex: 1;
+      overflow: auto;
+      background: #0b1120;
+      padding: 8px 10px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-all;
+      user-select: text;
+      -webkit-user-select: text;
+    }
+
+    .log-line {
+      color: #cbd5e1;
+    }
+
+    .log-line.err {
+      color: #fca5a5;
+    }
+
+    .log-line.warn {
+      color: #fcd34d;
+    }
+
+    .log-empty {
+      color: var(--text-muted);
+      padding: 12px 4px;
+      text-align: center;
+    }
   </style>
 </head>
 <body>
@@ -503,6 +593,7 @@
     <header class="topbar">
       <div class="topbar-left">
         <button id="btnToggleSidebar" class="btn" title="折叠/展开侧边栏">☰ 面板</button>
+        <button id="btnToggleLogs" class="btn" title="展开/收起运行日志">日志</button>
         <div class="brand">
           <span id="connDot" class="conn-dot"></span>
           <span>Go2 EDU 控制台</span>
@@ -605,6 +696,38 @@
       </main>
     </div>
 
+    <!-- Collapsible Runtime Log Drawer -->
+    <section id="logDrawer" class="log-drawer" aria-label="运行日志">
+      <div class="log-drawer-header">
+        <div class="log-drawer-group">
+          <select id="selLogTarget" class="log-select" title="日志源">
+            <option value="mapping" selected>mapping</option>
+            <option value="patrol">patrol</option>
+            <option value="web_monitor">web_monitor</option>
+          </select>
+          <span id="logFileMeta" class="log-meta">未加载</span>
+        </div>
+        <div class="log-drawer-group">
+          <select id="selLogLevel" class="log-select" title="日志级别过滤">
+            <option value="all" selected>全部</option>
+            <option value="warn">WARN+</option>
+            <option value="error">ERROR</option>
+          </select>
+          <input id="inputLogFilter" class="log-input" type="text" placeholder="关键词过滤..." />
+          <select id="selLogLines" class="log-select mono" title="尾部行数">
+            <option value="100">100行</option>
+            <option value="200" selected>200行</option>
+            <option value="500">500行</option>
+          </select>
+          <label class="layer-check"><input type="checkbox" id="chkLogAutoScroll" checked />自动滚底</label>
+          <button id="btnLogRefresh" class="btn">刷新</button>
+          <button id="btnLogCopy" class="btn">复制</button>
+          <button id="btnLogClose" class="btn">收起</button>
+        </div>
+      </div>
+      <div id="logBody" class="log-body"></div>
+    </section>
+
     <!-- Bottom Coordinate & Toast Bar -->
     <footer class="bottombar">
       <div class="coords-group mono">
@@ -658,6 +781,18 @@
       const btnModeAddWp = document.getElementById('btnModeAddWp');
       const btnModeDrawZone = document.getElementById('btnModeDrawZone');
       const btnSaveMap = document.getElementById('btnSaveMap');
+      const btnToggleLogs = document.getElementById('btnToggleLogs');
+      const logDrawer = document.getElementById('logDrawer');
+      const selLogTarget = document.getElementById('selLogTarget');
+      const logFileMeta = document.getElementById('logFileMeta');
+      const selLogLevel = document.getElementById('selLogLevel');
+      const inputLogFilter = document.getElementById('inputLogFilter');
+      const selLogLines = document.getElementById('selLogLines');
+      const chkLogAutoScroll = document.getElementById('chkLogAutoScroll');
+      const btnLogRefresh = document.getElementById('btnLogRefresh');
+      const btnLogCopy = document.getElementById('btnLogCopy');
+      const btnLogClose = document.getElementById('btnLogClose');
+      const logBody = document.getElementById('logBody');
 
       const layerChecks = {
         scan: document.getElementById('chkScan'),
@@ -704,6 +839,23 @@
       let lastWpSig = '';
       let lastKoSig = '';
       let toastTimer = null;
+
+      // Runtime log drawer state
+      let logDrawerOpen = false;
+      let logPollTimer = null;
+      let logEpoch = 0;
+      let logSig = '';
+      let logRawLines = [];
+      let logFilteredLines = [];
+      let logMeta = {
+        target: 'mapping',
+        exists: false,
+        file: '',
+        size_bytes: 0,
+        truncated: false,
+      };
+      let logAutoScroll = true;
+      let logLastError = '';
 
       // Exact coordinate transforms (Section 2.1)
       function worldToScreen(wx, wy) {
@@ -1817,6 +1969,303 @@
         }
       });
 
+      // Runtime log drawer helpers & serial polling (completely independent of telemetry pollLoop)
+      function formatBytes(bytes) {
+        const n = Number(bytes || 0);
+        if (!isFinite(n) || n <= 0) return '0 B';
+        if (n < 1024) return n + ' B';
+        if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+        return (n / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+
+      function classifyLogLine(line) {
+        if (/\b(?:ERROR|FATAL|CRITICAL)\b|traceback \(most recent call last\)/i.test(line)) {
+          return 'error';
+        }
+        if (/\bWARN(?:ING)?\b/i.test(line)) {
+          return 'warn';
+        }
+        return 'info';
+      }
+
+      function updateLogMetaUI() {
+        if (logLastError) {
+          logFileMeta.textContent = '读取失败: ' + logLastError;
+          return;
+        }
+        if (!logMeta.exists) {
+          logFileMeta.textContent = '暂无 ' + logMeta.target + ' 日志文件';
+          return;
+        }
+        let info = logMeta.file + ' · ' + formatBytes(logMeta.size_bytes);
+        if (logMeta.truncated) {
+          info += ' (已截断)';
+        }
+        logFileMeta.textContent = info;
+      }
+
+      function renderLogs() {
+        logBody.textContent = '';
+        if (logLastError && !logMeta.exists) {
+          logFilteredLines = [];
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'log-empty';
+          emptyEl.textContent = '读取日志失败: ' + logLastError;
+          logBody.appendChild(emptyEl);
+          return;
+        }
+        if (!logMeta.exists) {
+          logFilteredLines = [];
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'log-empty';
+          emptyEl.textContent = '暂无 ' + logMeta.target + ' 日志文件';
+          logBody.appendChild(emptyEl);
+          return;
+        }
+
+        const level = selLogLevel.value || 'all';
+        const keyword = (inputLogFilter.value || '').trim().toLowerCase();
+        const frag = document.createDocumentFragment();
+        const matched = [];
+
+        for (let i = 0; i < logRawLines.length; i++) {
+          const line = String(logRawLines[i]);
+          const cls = classifyLogLine(line);
+          if (level === 'error' && cls !== 'error') continue;
+          if (level === 'warn' && cls !== 'warn' && cls !== 'error') continue;
+          if (keyword && line.toLowerCase().indexOf(keyword) === -1) continue;
+
+          matched.push(line);
+          const div = document.createElement('div');
+          div.className = 'log-line' + (cls === 'error' ? ' err' : (cls === 'warn' ? ' warn' : ''));
+          div.textContent = line;
+          frag.appendChild(div);
+        }
+
+        logFilteredLines = matched;
+        if (matched.length === 0) {
+          const emptyEl = document.createElement('div');
+          emptyEl.className = 'log-empty';
+          emptyEl.textContent = '无匹配日志';
+          logBody.appendChild(emptyEl);
+        } else {
+          logBody.appendChild(frag);
+        }
+
+        if (logAutoScroll) {
+          logBody.scrollTop = logBody.scrollHeight;
+        }
+      }
+
+      function stopLogPolling() {
+        if (logPollTimer !== null) {
+          clearTimeout(logPollTimer);
+          logPollTimer = null;
+        }
+      }
+
+      function scheduleNextLogPoll(epoch) {
+        stopLogPolling();
+        if (!logDrawerOpen || epoch !== logEpoch) return;
+        logPollTimer = setTimeout(function () {
+          logPollTimer = null;
+          fetchLogTail(epoch, false);
+        }, 1000);
+      }
+
+      async function fetchLogTail(epoch, forceRefresh) {
+        if (!logDrawerOpen || epoch !== logEpoch) return;
+        const target = selLogTarget.value || 'mapping';
+        const lines = selLogLines.value || '200';
+        const sigParam = forceRefresh ? '' : logSig;
+        const url = '/api/logs/tail?target=' + encodeURIComponent(target)
+          + '&lines=' + encodeURIComponent(lines)
+          + (sigParam ? ('&sig=' + encodeURIComponent(sigParam)) : '');
+        try {
+          const resp = await fetch(url, { cache: 'no-store' });
+          if (!logDrawerOpen || epoch !== logEpoch) return;
+          let data = null;
+          try {
+            data = await resp.json();
+          } catch (_e) {
+            data = { ok: false, message: 'HTTP ' + resp.status };
+          }
+          if (!logDrawerOpen || epoch !== logEpoch) return;
+
+          if (!resp.ok || !data || data.ok === false) {
+            logLastError = (data && data.message) ? data.message : ('HTTP ' + resp.status);
+            updateLogMetaUI();
+            if (!logMeta.exists) {
+              renderLogs();
+            }
+          } else {
+            logLastError = '';
+            if (data.unchanged) {
+              logMeta.target = data.target || target;
+              logMeta.exists = Boolean(data.exists);
+              logMeta.file = data.file || logMeta.file;
+              logMeta.size_bytes = Number(data.size_bytes || 0);
+              if (data.sig) logSig = data.sig;
+              updateLogMetaUI();
+            } else {
+              logSig = data.sig || '';
+              logMeta = {
+                target: data.target || target,
+                exists: Boolean(data.exists),
+                file: data.file || '',
+                size_bytes: Number(data.size_bytes || 0),
+                truncated: Boolean(data.truncated),
+              };
+              logRawLines = Array.isArray(data.lines) ? data.lines : [];
+              updateLogMetaUI();
+              renderLogs();
+            }
+          }
+        } catch (err) {
+          if (!logDrawerOpen || epoch !== logEpoch) return;
+          logLastError = (err && err.message) ? err.message : '网络请求失败';
+          updateLogMetaUI();
+          if (!logMeta.exists) {
+            renderLogs();
+          }
+        } finally {
+          if (logDrawerOpen && epoch === logEpoch) {
+            scheduleNextLogPoll(epoch);
+          }
+        }
+      }
+
+      function setLogDrawerOpen(open) {
+        logDrawerOpen = Boolean(open);
+        logDrawer.classList.toggle('open', logDrawerOpen);
+        btnToggleLogs.classList.toggle('active', logDrawerOpen);
+        resizeCanvas();
+        requestAnimationFrame(resizeCanvas);
+        logEpoch += 1;
+        stopLogPolling();
+        if (logDrawerOpen) {
+          logSig = '';
+          fetchLogTail(logEpoch, true);
+        }
+      }
+
+      function fallbackCopyText(text) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.left = '-9999px';
+        ta.style.top = '0';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        ta.setSelectionRange(0, text.length);
+        let ok = false;
+        try {
+          ok = document.execCommand('copy');
+        } catch (_e) {
+          ok = false;
+        }
+        document.body.removeChild(ta);
+        return ok;
+      }
+
+      btnToggleLogs.addEventListener('click', function () {
+        setLogDrawerOpen(!logDrawerOpen);
+      });
+
+      btnLogClose.addEventListener('click', function () {
+        setLogDrawerOpen(false);
+      });
+
+      selLogTarget.addEventListener('change', function () {
+        logEpoch += 1;
+        stopLogPolling();
+        logSig = '';
+        logRawLines = [];
+        logFilteredLines = [];
+        logLastError = '';
+        logMeta = {
+          target: selLogTarget.value || 'mapping',
+          exists: false,
+          file: '',
+          size_bytes: 0,
+          truncated: false,
+        };
+        if (logDrawerOpen) {
+          fetchLogTail(logEpoch, true);
+        }
+      });
+
+      selLogLines.addEventListener('change', function () {
+        logEpoch += 1;
+        stopLogPolling();
+        logSig = '';
+        if (logDrawerOpen) {
+          fetchLogTail(logEpoch, true);
+        }
+      });
+
+      selLogLevel.addEventListener('change', function () {
+        renderLogs();
+      });
+
+      inputLogFilter.addEventListener('input', function () {
+        renderLogs();
+      });
+
+      chkLogAutoScroll.addEventListener('change', function () {
+        logAutoScroll = chkLogAutoScroll.checked;
+        if (logAutoScroll) {
+          logBody.scrollTop = logBody.scrollHeight;
+        }
+      });
+
+      logBody.addEventListener('scroll', function () {
+        const distToBottom = logBody.scrollHeight - logBody.scrollTop - logBody.clientHeight;
+        if (distToBottom > 24 && logAutoScroll) {
+          logAutoScroll = false;
+          chkLogAutoScroll.checked = false;
+        } else if (distToBottom <= 12 && !logAutoScroll) {
+          logAutoScroll = true;
+          chkLogAutoScroll.checked = true;
+        }
+      });
+
+      btnLogRefresh.addEventListener('click', function () {
+        if (!logDrawerOpen) return;
+        logEpoch += 1;
+        stopLogPolling();
+        logSig = '';
+        fetchLogTail(logEpoch, true);
+      });
+
+      btnLogCopy.addEventListener('click', async function () {
+        if (!logFilteredLines.length) {
+          showToast('当前无可复制日志', false);
+          return;
+        }
+        const text = logFilteredLines.join('\n');
+        let copied = false;
+        if (navigator.clipboard && window.isSecureContext) {
+          try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+          } catch (_e) {
+            copied = false;
+          }
+        }
+        if (!copied) {
+          copied = fallbackCopyText(text);
+        }
+        if (copied) {
+          showToast('已复制 ' + logFilteredLines.length + ' 行日志', true);
+        } else {
+          showToast('复制失败，请直接划选日志内容复制', false);
+        }
+      });
+
       // Keyboard shortcuts (Esc cancels mode/drawing; R resets view)
       window.addEventListener('keydown', function (e) {
         const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
@@ -1827,7 +2276,7 @@
           }
           return;
         }
-        if (tag === 'input' || tag === 'textarea') return;
+        if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
         if (e.key === 'r' || e.key === 'R') {
           resetView();
         }
