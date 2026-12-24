@@ -2,8 +2,6 @@ build/
 install/
 log/
 logs/
-maps/
-data/*.json
 data/*.tmp
 GEMINI_TASK.md
 __pycache__/
