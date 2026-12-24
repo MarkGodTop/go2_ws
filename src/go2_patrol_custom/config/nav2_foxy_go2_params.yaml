@@ -51,8 +51,6 @@ bt_navigator:
     global_frame: map
     robot_base_frame: base_link
     odom_topic: /odom
-    bt_loop_duration: 10
-    default_server_timeout: 500
     default_bt_xml_filename: "navigate_w_replanning_and_recovery.xml"
     plugin_lib_names:
       - nav2_compute_path_to_pose_action_bt_node
@@ -257,5 +255,5 @@ recoveries_server:
     use_sim_time: False
     simulate_ahead_time: 2.0
     max_rotational_vel: 0.45
-    min_rotational_vel: 0.20
+    min_rotational_vel: 0.35
     rotational_acc_lim: 1.2

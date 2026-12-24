@@ -8,25 +8,20 @@
   <BehaviorTree ID="MainTree">
     <RecoveryNode name="NavigateRecovery" number_of_retries="4">
       <PipelineSequence name="NavigateWithReplanning">
-        <RateController hz="1.5">
+        <RateController hz="1.0">
           <RecoveryNode name="ComputePathToPose" number_of_retries="1">
-            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased"/>
+            <ComputePathToPose goal="{goal}" path="{path}" planner_id="GridBased" server_timeout="500"/>
             <ClearEntireCostmap name="ClearGlobalCostmap-Context" service_name="global_costmap/clear_entirely_global_costmap"/>
           </RecoveryNode>
         </RateController>
-        <RecoveryNode name="FollowPath" number_of_retries="1">
-          <FollowPath controller_id="FollowPath" path="{path}"/>
-          <ClearEntireCostmap name="ClearLocalCostmap-Context" service_name="local_costmap/clear_entirely_local_costmap"/>
-        </RecoveryNode>
+        <FollowPath controller_id="FollowPath" path="{path}" server_timeout="500"/>
       </PipelineSequence>
       <SequenceStar name="RecoveryActions">
         <ClearEntireCostmap name="ClearLocalCostmap-Subtree" service_name="local_costmap/clear_entirely_local_costmap"/>
         <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
-        <RoundRobin name="WaitSpinOrBackUp">
-          <Wait wait_duration="4"/>
-          <Spin spin_dist="1.2"/>
-          <BackUp backup_dist="0.30" backup_speed="0.10"/>
-          <Wait wait_duration="5"/>
+        <RoundRobin name="WaitOrBackUp">
+          <Wait wait_duration="2" server_timeout="500"/>
+          <BackUp backup_dist="0.25" backup_speed="0.12" server_timeout="500"/>
         </RoundRobin>
       </SequenceStar>
     </RecoveryNode>
