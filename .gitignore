@@ -6,7 +6,6 @@ maps/
 data/*.json
 data/*.tmp
 GEMINI_TASK.md
-src/go2_ros2_toolbox/
 __pycache__/
 *.pyc
 .DS_Store
