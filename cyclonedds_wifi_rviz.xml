@@ -1,0 +1,22 @@
+<CycloneDDS>
+  <Domain id="any">
+    <General>
+      <Interfaces>
+        <NetworkInterface name="eth0" priority="1" multicast="default" />
+        <NetworkInterface name="wlan0" priority="2" multicast="default" />
+      </Interfaces>
+      <AllowMulticast>default</AllowMulticast>
+    </General>
+    <Discovery>
+      <ParticipantIndex>auto</ParticipantIndex>
+      <MaxAutoParticipantIndex>100</MaxAutoParticipantIndex>
+      <Peers>
+        <Peer address="127.0.0.1" />
+        <Peer address="192.168.123.18" />
+        <Peer address="192.168.99.176" />
+      </Peers>
+    </Discovery>
+  </Domain>
+</CycloneDDS>
+
+
