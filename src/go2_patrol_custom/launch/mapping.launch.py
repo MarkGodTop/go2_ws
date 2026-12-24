@@ -93,16 +93,41 @@ def generate_launch_description():
         pass
 
     try:
-        pkg_go2_perception = get_package_share_directory('go2_perception')
-        go2_pointcloud_launch = os.path.join(
-            pkg_go2_perception, 'launch', 'go2_pointcloud_process.launch.py'
-        )
-        actions.append(
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(go2_pointcloud_launch),
+        get_package_share_directory('go2_perception')
+        actions.extend([
+            Node(
+                package='go2_perception',
+                executable='cloud_accumulation',
+                name='cloud_accumulation',
                 condition=IfCondition(start_driver),
-            )
-        )
+                remappings=[('cloud', '/trans_cloud')],
+                parameters=[{'max_clouds': 3}],
+            ),
+            Node(
+                package='go2_perception',
+                executable='pointcloud_to_laserscan_node',
+                name='pointcloud_to_laserscan_node',
+                condition=IfCondition(start_driver),
+                remappings=[
+                    ('cloud_in', '/trans_cloud'),
+                    ('scan', '/scan'),
+                ],
+                parameters=[{
+                    'target_frame': 'base_link',
+                    'transform_tolerance': 0.1,
+                    'min_height': -0.1,
+                    'max_height': 1.0,
+                    'angle_min': -3.14,
+                    'angle_max': 3.14,
+                    'angle_increment': 0.0087,
+                    'scan_time': 0.08,
+                    'range_min': 0.20,
+                    'range_max': 20.0,
+                    'use_inf': True,
+                    'inf_epsilon': 1.0,
+                }],
+            ),
+        ])
     except Exception:
         pass
 
@@ -189,10 +214,10 @@ def generate_launch_description():
                 'cmd_vel_in': '/cmd_vel_nav',
                 'cmd_vel_out': '/cmd_vel',
                 'scan_topic': scan_topic,
-                'max_vx': 0.30,
+                'max_vx': 0.25,
                 'min_vx': -0.20,
                 'max_vy': 0.12,
-                'max_wz': 0.60,
+                'max_wz': 0.40,
                 'watchdog_timeout': 0.50,
                 'front_stop_distance': 0.45,
                 'full_stop_distance': 0.30,

@@ -56,11 +56,11 @@ controller_server:
       debug_trajectory_details: False
       min_vel_x: 0.0
       min_vel_y: -0.12
-      max_vel_x: 0.30
+      max_vel_x: 0.25
       max_vel_y: 0.12
-      max_vel_theta: 0.60
+      max_vel_theta: 0.40
       min_speed_xy: 0.08
-      max_speed_xy: 0.30
+      max_speed_xy: 0.25
       min_speed_theta: 0.15
       acc_lim_x: 1.0
       acc_lim_y: 0.5
