@@ -585,6 +585,261 @@
       padding: 12px 4px;
       text-align: center;
     }
+
+    /* Robot Hardware Status Badge & Sidebar Card */
+    .badge-btn {
+      font: inherit;
+      font-size: 12px;
+      color: var(--text-main);
+      cursor: pointer;
+      transition: background 0.12s, border-color 0.12s, filter 0.12s;
+    }
+
+    .badge-btn:hover {
+      filter: brightness(1.12);
+      border-color: var(--accent);
+    }
+
+    .btn-xs {
+      padding: 2px 7px;
+      font-size: 11px;
+    }
+
+    .robot-status-header {
+      cursor: pointer;
+      gap: 6px;
+    }
+
+    .robot-status-header-right {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .robot-status-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      padding-top: 2px;
+    }
+
+    .robot-subcard {
+      padding: 7px 8px;
+      border-radius: 6px;
+      background: var(--bg-card);
+      border: 1px solid rgba(59, 75, 99, 0.75);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      min-width: 0;
+    }
+
+    .robot-subhead {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-main);
+    }
+
+    .robot-topic-tag {
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 4px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+      color: var(--text-muted);
+      white-space: nowrap;
+    }
+
+    .robot-topic-tag.ok {
+      background: rgba(34, 197, 94, 0.16);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+    }
+
+    .robot-topic-tag.warn {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fcd34d;
+    }
+
+    .robot-topic-tag.err {
+      background: rgba(239, 68, 68, 0.2);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fca5a5;
+    }
+
+    .robot-battery-row {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .robot-battery-soc {
+      font-size: 15px;
+      font-weight: 700;
+      color: var(--text-main);
+    }
+
+    .robot-battery-bar {
+      width: 100%;
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(15, 23, 42, 0.85);
+      border: 1px solid rgba(59, 75, 99, 0.7);
+      overflow: hidden;
+    }
+
+    .robot-battery-fill {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      background: var(--accent);
+      transition: width 0.2s ease;
+    }
+
+    .robot-battery-fill.ok {
+      background: var(--green);
+    }
+
+    .robot-battery-fill.warn {
+      background: var(--orange);
+    }
+
+    .robot-battery-fill.err {
+      background: var(--red);
+    }
+
+    .motor-grid {
+      display: grid;
+      grid-template-columns: 38px repeat(3, 1fr);
+      gap: 4px;
+      align-items: center;
+    }
+
+    .motor-hdr {
+      font-size: 11px;
+      color: var(--text-muted);
+      text-align: center;
+    }
+
+    .motor-leg {
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--text-muted);
+      text-align: left;
+      padding-left: 2px;
+    }
+
+    .motor-cell {
+      padding: 3px 2px;
+      border-radius: 4px;
+      text-align: center;
+      font-size: 11px;
+      border: 1px solid var(--border);
+      background: rgba(15, 23, 42, 0.55);
+      color: var(--text-main);
+      white-space: nowrap;
+    }
+
+    .motor-cell.ok {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #86efac;
+    }
+
+    .motor-cell.warn {
+      background: rgba(245, 158, 11, 0.18);
+      border-color: rgba(245, 158, 11, 0.55);
+      color: #fcd34d;
+    }
+
+    .motor-cell.err {
+      background: rgba(239, 68, 68, 0.22);
+      border-color: rgba(239, 68, 68, 0.65);
+      color: #fca5a5;
+    }
+
+    .motor-cell.na {
+      color: var(--text-muted);
+    }
+
+    .robot-kv-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+    }
+
+    .robot-kv-item {
+      padding: 5px 6px;
+      border-radius: 5px;
+      background: rgba(15, 23, 42, 0.55);
+      border: 1px solid rgba(59, 75, 99, 0.55);
+      min-width: 0;
+    }
+
+    .robot-kv-label {
+      font-size: 10px;
+      color: var(--text-muted);
+      margin-bottom: 2px;
+    }
+
+    .robot-kv-val {
+      font-size: 11px;
+      color: var(--text-main);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .robot-alert-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .robot-alert-item {
+      padding: 5px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      line-height: 1.35;
+      border: 1px solid var(--border);
+    }
+
+    .robot-alert-item.warn {
+      background: rgba(245, 158, 11, 0.16);
+      border-color: rgba(245, 158, 11, 0.5);
+      color: #fcd34d;
+    }
+
+    .robot-alert-item.err {
+      background: rgba(239, 68, 68, 0.18);
+      border-color: rgba(239, 68, 68, 0.55);
+      color: #fca5a5;
+    }
+
+    .robot-soft-note {
+      padding: 5px 7px;
+      border-radius: 5px;
+      font-size: 11px;
+      line-height: 1.35;
+      background: rgba(56, 189, 248, 0.1);
+      border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd;
+    }
+
+    .robot-muted-ref {
+      color: var(--text-muted);
+      font-size: 11px;
+      line-height: 1.35;
+    }
   </style>
 </head>
 <body>
@@ -606,6 +861,7 @@
         <span id="badgeTask" class="badge">任务: IDLE</span>
         <span id="badgeSafety" class="badge">安全: --</span>
         <span id="badgeRtk" class="badge">RTK: DISABLED</span>
+        <button id="badgeRobot" type="button" class="badge badge-btn mono" title="点击查看机器狗本体状态">狗: --</button>
       </div>
       <button id="btnEstop" class="btn-estop" title="立即取消导航并下发零速度">急停 STOP</button>
     </header>
@@ -623,6 +879,90 @@
             </div>
             <div id="activeTaskText" class="mono" style="font-size:12px;color:#e0f2fe;"></div>
           </div>
+
+          <!-- Robot Hardware Status (Collapsed by default) -->
+          <section id="sectionRobotStatus" class="panel-section">
+            <div id="robotStatusHeader" class="section-header robot-status-header">
+              <span>机器狗状态</span>
+              <div class="robot-status-header-right">
+                <span id="robotStatusPill" class="badge">--</span>
+                <button id="btnToggleRobotStatus" type="button" class="btn btn-xs" aria-expanded="false">展开</button>
+              </div>
+            </div>
+            <div id="robotStatusBody" class="robot-status-body" style="display:none;">
+              <div id="robotAlerts" class="robot-alert-list" style="display:none;"></div>
+              <div id="robotSoftNotes" class="robot-alert-list" style="display:none;"></div>
+
+              <div class="robot-subcard">
+                <div class="robot-subhead">
+                  <span>电池与供电</span>
+                  <span id="robotLowTopicState" class="robot-topic-tag">底层: 未连接</span>
+                </div>
+                <div class="robot-battery-row">
+                  <span id="robotBatterySoc" class="robot-battery-soc mono">--%</span>
+                  <span id="robotBatteryMeta" class="mono robot-muted-ref">-- V · --</span>
+                </div>
+                <div class="robot-battery-bar">
+                  <div id="robotBatteryFill" class="robot-battery-fill"></div>
+                </div>
+              </div>
+
+              <div class="robot-subcard">
+                <div class="robot-subhead">
+                  <span>12 关节电机温度</span>
+                  <span id="robotMotorSummary" class="mono robot-muted-ref">最高 --°C · 温差 --°C</span>
+                </div>
+                <div class="motor-grid">
+                  <div class="motor-hdr">腿</div>
+                  <div class="motor-hdr">髋</div>
+                  <div class="motor-hdr">大腿</div>
+                  <div class="motor-hdr">小腿</div>
+                  <div class="motor-leg mono">FR</div>
+                  <div id="motorCell0" class="motor-cell mono na">--</div>
+                  <div id="motorCell1" class="motor-cell mono na">--</div>
+                  <div id="motorCell2" class="motor-cell mono na">--</div>
+                  <div class="motor-leg mono">FL</div>
+                  <div id="motorCell3" class="motor-cell mono na">--</div>
+                  <div id="motorCell4" class="motor-cell mono na">--</div>
+                  <div id="motorCell5" class="motor-cell mono na">--</div>
+                  <div class="motor-leg mono">RR</div>
+                  <div id="motorCell6" class="motor-cell mono na">--</div>
+                  <div id="motorCell7" class="motor-cell mono na">--</div>
+                  <div id="motorCell8" class="motor-cell mono na">--</div>
+                  <div class="motor-leg mono">RL</div>
+                  <div id="motorCell9" class="motor-cell mono na">--</div>
+                  <div id="motorCell10" class="motor-cell mono na">--</div>
+                  <div id="motorCell11" class="motor-cell mono na">--</div>
+                </div>
+                <div id="robotImuRef" class="mono robot-muted-ref">IMU: --°C (参考，不参与告警)</div>
+              </div>
+
+              <div class="robot-subcard">
+                <div class="robot-subhead">
+                  <span>运控状态</span>
+                  <span id="robotSportTopicState" class="robot-topic-tag">运控: 未连接</span>
+                </div>
+                <div class="robot-kv-grid">
+                  <div class="robot-kv-item">
+                    <div class="robot-kv-label">状态机 ID</div>
+                    <div id="robotSportStateId" class="robot-kv-val mono">--</div>
+                  </div>
+                  <div class="robot-kv-item">
+                    <div class="robot-kv-label">Mode / Gait</div>
+                    <div id="robotSportModeGait" class="robot-kv-val mono">-- / --</div>
+                  </div>
+                  <div class="robot-kv-item">
+                    <div class="robot-kv-label">机身高度</div>
+                    <div id="robotSportHeight" class="robot-kv-val mono">-- m</div>
+                  </div>
+                  <div class="robot-kv-item">
+                    <div class="robot-kv-label">数据时效</div>
+                    <div id="robotFreshness" class="robot-kv-val mono">--</div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </section>
 
           <!-- Waypoints Management -->
           <section id="sectionWaypoints" class="panel-section">
@@ -755,10 +1095,33 @@
       const badgeTask = document.getElementById('badgeTask');
       const badgeSafety = document.getElementById('badgeSafety');
       const badgeRtk = document.getElementById('badgeRtk');
+      const badgeRobot = document.getElementById('badgeRobot');
 
       const sidebar = document.getElementById('sidebar');
       const activeTaskCard = document.getElementById('activeTaskCard');
       const activeTaskText = document.getElementById('activeTaskText');
+      const sectionRobotStatus = document.getElementById('sectionRobotStatus');
+      const robotStatusHeader = document.getElementById('robotStatusHeader');
+      const robotStatusPill = document.getElementById('robotStatusPill');
+      const btnToggleRobotStatus = document.getElementById('btnToggleRobotStatus');
+      const robotStatusBody = document.getElementById('robotStatusBody');
+      const robotAlerts = document.getElementById('robotAlerts');
+      const robotSoftNotes = document.getElementById('robotSoftNotes');
+      const robotLowTopicState = document.getElementById('robotLowTopicState');
+      const robotBatterySoc = document.getElementById('robotBatterySoc');
+      const robotBatteryMeta = document.getElementById('robotBatteryMeta');
+      const robotBatteryFill = document.getElementById('robotBatteryFill');
+      const robotMotorSummary = document.getElementById('robotMotorSummary');
+      const robotImuRef = document.getElementById('robotImuRef');
+      const robotSportTopicState = document.getElementById('robotSportTopicState');
+      const robotSportStateId = document.getElementById('robotSportStateId');
+      const robotSportModeGait = document.getElementById('robotSportModeGait');
+      const robotSportHeight = document.getElementById('robotSportHeight');
+      const robotFreshness = document.getElementById('robotFreshness');
+      const motorCells = [];
+      for (let i = 0; i < 12; i += 1) {
+        motorCells.push(document.getElementById('motorCell' + i));
+      }
       const sectionWaypoints = document.getElementById('sectionWaypoints');
       const sectionKeepout = document.getElementById('sectionKeepout');
       const assetsOfflineHint = document.getElementById('assetsOfflineHint');
@@ -839,6 +1202,8 @@
       let lastWpSig = '';
       let lastKoSig = '';
       let toastTimer = null;
+      let robotStatusExpanded = false;
+      let lastRobotStatusSig = '';
 
       // Runtime log drawer state
       let logDrawerOpen = false;
@@ -1138,11 +1503,324 @@
         });
       }
 
+      function setRobotStatusExpanded(expanded) {
+        robotStatusExpanded = Boolean(expanded);
+        robotStatusBody.style.display = robotStatusExpanded ? 'flex' : 'none';
+        btnToggleRobotStatus.textContent = robotStatusExpanded ? '收起' : '展开';
+        btnToggleRobotStatus.setAttribute('aria-expanded', robotStatusExpanded ? 'true' : 'false');
+      }
+
+      function renderRobotStatus() {
+        if (!telemetry) {
+          const offlineSig = isOnline ? 'no-telemetry-online' : 'no-telemetry-offline';
+          if (offlineSig === lastRobotStatusSig) return;
+          lastRobotStatusSig = offlineSig;
+
+          badgeRobot.textContent = isOnline ? '狗: --' : '狗: 未连接';
+          badgeRobot.className = 'badge badge-btn mono';
+          badgeRobot.title = isOnline
+            ? '等待机器狗本体状态数据（点击展开详情）'
+            : 'Web 后端未连接（点击展开详情）';
+          robotStatusPill.textContent = isOnline ? '--' : '未连接';
+          robotStatusPill.className = 'badge';
+          robotAlerts.style.display = 'none';
+          robotAlerts.textContent = '';
+          robotSoftNotes.style.display = 'none';
+          robotSoftNotes.textContent = '';
+          robotLowTopicState.textContent = '底层: 未连接';
+          robotLowTopicState.className = 'robot-topic-tag';
+          robotBatterySoc.textContent = '--%';
+          robotBatteryMeta.textContent = '-- V · --';
+          robotBatteryFill.style.width = '0%';
+          robotBatteryFill.className = 'robot-battery-fill';
+          robotMotorSummary.textContent = '最高 --°C · 温差 --°C';
+          for (let i = 0; i < motorCells.length; i += 1) {
+            if (motorCells[i]) {
+              motorCells[i].textContent = '--';
+              motorCells[i].className = 'motor-cell mono na';
+            }
+          }
+          robotImuRef.textContent = 'IMU: --°C (参考，不参与告警)';
+          robotSportTopicState.textContent = '运控: 未连接';
+          robotSportTopicState.className = 'robot-topic-tag';
+          robotSportStateId.textContent = '--';
+          robotSportModeGait.textContent = '-- / --';
+          robotSportHeight.textContent = '-- m';
+          robotFreshness.textContent = '--';
+          return;
+        }
+
+        if (!isOnline) {
+          const webOffSig = 'web-offline';
+          if (webOffSig === lastRobotStatusSig) return;
+          lastRobotStatusSig = webOffSig;
+
+          badgeRobot.textContent = '狗: Web离线';
+          badgeRobot.className = 'badge badge-btn mono';
+          badgeRobot.title = 'Web 后端已断连，当前数据非实时（点击展开详情）';
+          robotStatusPill.textContent = 'Web 离线';
+          robotStatusPill.className = 'badge';
+          robotLowTopicState.textContent = '底层: Web离线';
+          robotLowTopicState.className = 'robot-topic-tag';
+          robotSportTopicState.textContent = '运控: Web离线';
+          robotSportTopicState.className = 'robot-topic-tag';
+          return;
+        }
+
+        const rs = telemetry.robot_status || null;
+        if (!rs) {
+          const missingSig = 'online-no-rs';
+          if (missingSig === lastRobotStatusSig) return;
+          lastRobotStatusSig = missingSig;
+
+          badgeRobot.textContent = '狗: --';
+          badgeRobot.className = 'badge badge-btn mono';
+          badgeRobot.title = '后端未返回 robot_status（点击展开详情）';
+          robotStatusPill.textContent = '--';
+          robotStatusPill.className = 'badge';
+          return;
+        }
+
+        const low = rs.lowstate || {};
+        const sport = rs.sportstate || {};
+        const warnings = Array.isArray(rs.warnings) ? rs.warnings : [];
+        const softNotes = Array.isArray(rs.soft_notes) ? rs.soft_notes : [];
+        const temps = Array.isArray(low.motor_temps_c) ? low.motor_temps_c : [];
+        const lowAgeInt = (typeof low.age_sec === 'number' && Number.isFinite(low.age_sec))
+          ? Math.floor(low.age_sec) : -1;
+        const sportAgeInt = (typeof sport.age_sec === 'number' && Number.isFinite(sport.age_sec))
+          ? Math.floor(sport.age_sec) : -1;
+
+        const sig = JSON.stringify([
+          'online',
+          Boolean(rs.available),
+          String(rs.level || ''),
+          String(rs.summary || ''),
+          warnings,
+          softNotes,
+          Boolean(low.received),
+          Boolean(low.online),
+          lowAgeInt,
+          low.soc,
+          low.power_v,
+          low.bms_status,
+          low.bms_status_label,
+          low.battery_level,
+          low.imu_temp_c,
+          temps,
+          low.motor_max_temp_c,
+          low.motor_temp_delta_c,
+          low.motor_temp_level,
+          Boolean(sport.received),
+          Boolean(sport.online),
+          sportAgeInt,
+          sport.mode,
+          sport.gait_type,
+          sport.body_height_m,
+          sport.state_id,
+          sport.state_id_label,
+        ]);
+        if (sig === lastRobotStatusSig) return;
+        lastRobotStatusSig = sig;
+
+        const level = String(rs.level || 'offline');
+        const summary = String(rs.summary || '未连接');
+        const hasSoc = typeof low.soc === 'number' && Number.isFinite(low.soc);
+        const hasMaxTemp = typeof low.motor_max_temp_c === 'number' && Number.isFinite(low.motor_max_temp_c);
+
+        // Topbar summary badge
+        let badgeText = '狗: --';
+        let badgeLevelClass = '';
+        if (level === 'unavailable') {
+          badgeText = '狗: 无驱动包';
+          badgeLevelClass = '';
+        } else if (level === 'offline') {
+          badgeText = '狗: ' + summary;
+          badgeLevelClass = 'warn';
+        } else if (low.online) {
+          if (hasSoc && hasMaxTemp) {
+            badgeText = '电量 ' + low.soc + '% · ' + low.motor_max_temp_c + '°C';
+          } else if (hasSoc) {
+            badgeText = '电量 ' + low.soc + '%';
+          } else {
+            badgeText = '狗: ' + summary;
+          }
+          badgeLevelClass = (level === 'err' || level === 'warn' || level === 'ok') ? level : '';
+        } else {
+          badgeText = '狗: 运控在线';
+          badgeLevelClass = (level === 'err' || level === 'warn' || level === 'ok') ? level : '';
+        }
+
+        badgeRobot.textContent = badgeText;
+        badgeRobot.className = 'badge badge-btn mono' + (badgeLevelClass ? ' ' + badgeLevelClass : '');
+        const tipParts = [summary];
+        warnings.forEach(function (w) {
+          const txt = String(w);
+          if (txt && tipParts.indexOf(txt) < 0) {
+            tipParts.push(txt);
+          }
+        });
+        badgeRobot.title = tipParts.join(' | ') + '（点击展开详情）';
+
+        // Sidebar header pill
+        let pillText = '--';
+        let pillCls = '';
+        if (level === 'ok') {
+          pillText = '正常';
+          pillCls = 'ok';
+        } else if (level === 'warn') {
+          pillText = '注意';
+          pillCls = 'warn';
+        } else if (level === 'err') {
+          pillText = '告警';
+          pillCls = 'err';
+        } else if (level === 'offline') {
+          pillText = summary;
+          pillCls = 'warn';
+        } else if (level === 'unavailable') {
+          pillText = '无驱动包';
+          pillCls = '';
+        }
+        robotStatusPill.textContent = pillText;
+        robotStatusPill.className = 'badge' + (pillCls ? ' ' + pillCls : '');
+
+        // Alerts & soft notes (textContent + createElement only)
+        robotAlerts.textContent = '';
+        if (warnings.length > 0) {
+          robotAlerts.style.display = 'flex';
+          warnings.forEach(function (w) {
+            const item = document.createElement('div');
+            const msgText = String(w);
+            const isErrAlert = (
+              msgText.indexOf('告警') >= 0 ||
+              msgText.indexOf('严重不足') >= 0 ||
+              msgText.indexOf('过热') >= 0
+            );
+            item.className = 'robot-alert-item ' + (isErrAlert ? 'err' : 'warn');
+            item.textContent = msgText;
+            robotAlerts.appendChild(item);
+          });
+        } else if (level === 'unavailable' || level === 'offline') {
+          robotAlerts.style.display = 'flex';
+          const item = document.createElement('div');
+          item.className = 'robot-alert-item warn';
+          item.textContent = summary;
+          robotAlerts.appendChild(item);
+        } else {
+          robotAlerts.style.display = 'none';
+        }
+
+        robotSoftNotes.textContent = '';
+        if (softNotes.length > 0) {
+          robotSoftNotes.style.display = 'flex';
+          softNotes.forEach(function (note) {
+            const item = document.createElement('div');
+            item.className = 'robot-soft-note';
+            item.textContent = String(note);
+            robotSoftNotes.appendChild(item);
+          });
+        } else {
+          robotSoftNotes.style.display = 'none';
+        }
+
+        // Battery & power
+        if (low.online) {
+          robotLowTopicState.textContent = '底层: 在线';
+          robotLowTopicState.className = 'robot-topic-tag ok';
+        } else if (low.received) {
+          robotLowTopicState.textContent = '底层: 超时';
+          robotLowTopicState.className = 'robot-topic-tag warn';
+        } else {
+          robotLowTopicState.textContent = '底层: 未连接';
+          robotLowTopicState.className = 'robot-topic-tag';
+        }
+
+        if (hasSoc) {
+          const socClamped = Math.max(0, Math.min(100, low.soc));
+          robotBatterySoc.textContent = low.soc + '%';
+          robotBatteryFill.style.width = socClamped + '%';
+        } else {
+          robotBatterySoc.textContent = '--%';
+          robotBatteryFill.style.width = '0%';
+        }
+        const batLvl = String(low.battery_level || 'unknown');
+        robotBatteryFill.className = 'robot-battery-fill' + (
+          (batLvl === 'ok' || batLvl === 'warn' || batLvl === 'err') ? (' ' + batLvl) : ''
+        );
+        const powerStr = (typeof low.power_v === 'number' && Number.isFinite(low.power_v))
+          ? (low.power_v.toFixed(2) + ' V')
+          : '-- V';
+        const bmsStr = low.bms_status_label ? String(low.bms_status_label) : '--';
+        robotBatteryMeta.textContent = powerStr + ' · ' + bmsStr;
+
+        // 12 motor temperatures
+        const maxStr = hasMaxTemp ? (low.motor_max_temp_c + '°C') : '--°C';
+        const deltaStr = (typeof low.motor_temp_delta_c === 'number' && Number.isFinite(low.motor_temp_delta_c))
+          ? (low.motor_temp_delta_c + '°C')
+          : '--°C';
+        robotMotorSummary.textContent = '最高 ' + maxStr + ' · 温差 ' + deltaStr;
+
+        for (let i = 0; i < motorCells.length; i += 1) {
+          const cell = motorCells[i];
+          if (!cell) continue;
+          const val = (i < temps.length && typeof temps[i] === 'number' && Number.isFinite(temps[i]))
+            ? temps[i] : null;
+          if (val === null) {
+            cell.textContent = '--';
+            cell.className = 'motor-cell mono na';
+          } else {
+            cell.textContent = val + '°C';
+            if (!low.online) {
+              cell.className = 'motor-cell mono na';
+            } else if (val >= 75) {
+              cell.className = 'motor-cell mono err';
+            } else if (val >= 60) {
+              cell.className = 'motor-cell mono warn';
+            } else {
+              cell.className = 'motor-cell mono ok';
+            }
+          }
+        }
+
+        const imuStr = (typeof low.imu_temp_c === 'number' && Number.isFinite(low.imu_temp_c))
+          ? (low.imu_temp_c + '°C')
+          : '--°C';
+        robotImuRef.textContent = 'IMU: ' + imuStr + ' (参考，不参与告警)';
+
+        // SportModeState
+        if (sport.online) {
+          robotSportTopicState.textContent = '运控: 在线';
+          robotSportTopicState.className = 'robot-topic-tag ok';
+        } else if (sport.received) {
+          robotSportTopicState.textContent = '运控: 超时';
+          robotSportTopicState.className = 'robot-topic-tag warn';
+        } else {
+          robotSportTopicState.textContent = '运控: 未连接';
+          robotSportTopicState.className = 'robot-topic-tag';
+        }
+
+        robotSportStateId.textContent = sport.state_id_label ? String(sport.state_id_label) : '--';
+        robotSportStateId.title = sport.state_id_label ? String(sport.state_id_label) : '';
+        const modeStr = (typeof sport.mode === 'number' && Number.isFinite(sport.mode))
+          ? String(sport.mode) : '--';
+        const gaitStr = (typeof sport.gait_type === 'number' && Number.isFinite(sport.gait_type))
+          ? String(sport.gait_type) : '--';
+        robotSportModeGait.textContent = modeStr + ' / ' + gaitStr;
+        robotSportHeight.textContent = (
+          typeof sport.body_height_m === 'number' && Number.isFinite(sport.body_height_m)
+        ) ? (sport.body_height_m.toFixed(2) + ' m') : '-- m';
+
+        const lowAgeStr = lowAgeInt >= 0 ? (lowAgeInt + 's') : '--';
+        const sportAgeStr = sportAgeInt >= 0 ? (sportAgeInt + 's') : '--';
+        robotFreshness.textContent = '底 ' + lowAgeStr + ' / 运 ' + sportAgeStr;
+      }
+
       function updateStatusUI() {
         connDot.classList.toggle('online', isOnline);
         if (!telemetry) {
           badgeMode.textContent = isOnline ? '在线' : '未连接';
           badgeMode.className = 'badge ' + (isOnline ? 'info' : 'err');
+          renderRobotStatus();
           return;
         }
 
@@ -1276,6 +1954,7 @@
           Array.isArray(telemetry.keepout_zones) ? telemetry.keepout_zones : [],
           assetsOnline
         );
+        renderRobotStatus();
       }
 
       // Map PNG seamless async loader
@@ -1845,6 +2524,18 @@
       // Toolbar & sidebar button handlers
       document.getElementById('btnToggleSidebar').addEventListener('click', function () {
         sidebar.classList.toggle('collapsed');
+      });
+
+      robotStatusHeader.addEventListener('click', function () {
+        setRobotStatusExpanded(!robotStatusExpanded);
+      });
+
+      badgeRobot.addEventListener('click', function () {
+        if (sidebar.classList.contains('collapsed')) {
+          sidebar.classList.remove('collapsed');
+        }
+        setRobotStatusExpanded(true);
+        sectionRobotStatus.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       });
 
       document.querySelectorAll('.mode-btn').forEach(function (btn) {

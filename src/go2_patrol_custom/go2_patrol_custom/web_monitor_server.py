@@ -45,6 +45,12 @@ except ImportError:
     rclpy = None
     Node = object  # type: ignore
 
+try:
+    from unitree_go.msg import LowState, SportModeState
+except ImportError:
+    LowState = None  # type: ignore
+    SportModeState = None  # type: ignore
+
 
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 _MAX_POST_BYTES = 1024 * 1024  # 1 MB
@@ -55,6 +61,260 @@ _LOG_MIN_LINES = 10
 _LOG_MAX_LINES = 1000
 _LOG_MAX_BYTES = 256 * 1024
 _ANSI_ESCAPE_RE = re.compile(r'\x1b\[[0-?]*[ -/]*[@-~]')
+
+_DEFAULT_LOWSTATE_TOPIC = '/lf/lowstate'
+_DEFAULT_SPORTSTATE_TOPIC = '/lf/sportmodestate'
+_DEFAULT_ROBOT_STATE_MAX_HZ = 2.0
+_DEFAULT_ROBOT_STATE_STALE_SEC = 2.5
+_SOC_ERR_MAX = 15
+_SOC_WARN_MAX = 25
+_MOTOR_TEMP_WARN_MIN = 60
+_MOTOR_TEMP_ERR_MIN = 75
+_MOTOR_TEMP_DELTA_WARN_MIN = 25
+_BMS_STATUS_LABELS: Dict[int, str] = {
+    8: '正常放电 (DCHG)',
+    11: '告警 (ALARM)',
+}
+_SPORT_STATE_ID_LABELS: Dict[int, str] = {
+    100: '灵动 (Agile)',
+    1001: '阻尼 (Damp)',
+    1002: '站立锁定 (StandLock)',
+}
+
+
+def _safe_finite_float(val: Any, ndigits: int) -> Optional[float]:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return round(fval, ndigits)
+
+
+def _safe_int(val: Any) -> Optional[int]:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, int):
+        return val
+    try:
+        fval = float(val)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(fval):
+        return None
+    return int(round(fval))
+
+
+def summarize_robot_status(
+    unitree_available: bool,
+    lowstate_raw: Optional[Dict[str, Any]],
+    lowstate_stamp: Optional[float],
+    sportstate_raw: Optional[Dict[str, Any]],
+    sportstate_stamp: Optional[float],
+    now_mono: float,
+    lowstate_topic: str = _DEFAULT_LOWSTATE_TOPIC,
+    sportstate_topic: str = _DEFAULT_SPORTSTATE_TOPIC,
+    stale_sec: float = _DEFAULT_ROBOT_STATE_STALE_SEC,
+) -> Dict[str, Any]:
+    """Summarize Go2 lowstate & sportmodestate telemetry using monotonic timestamps."""
+    available = bool(unitree_available)
+    try:
+        stale_val = float(stale_sec)
+        if not math.isfinite(stale_val) or stale_val < 0.0:
+            stale_val = _DEFAULT_ROBOT_STATE_STALE_SEC
+    except (TypeError, ValueError):
+        stale_val = _DEFAULT_ROBOT_STATE_STALE_SEC
+
+    try:
+        now_val = float(now_mono)
+        if not math.isfinite(now_val):
+            now_val = 0.0
+    except (TypeError, ValueError):
+        now_val = 0.0
+
+    def _calc_age(stamp: Optional[float]) -> Tuple[Optional[float], Optional[float]]:
+        if stamp is None or isinstance(stamp, bool):
+            return None, None
+        try:
+            sval = float(stamp)
+        except (TypeError, ValueError):
+            return None, None
+        if not math.isfinite(sval):
+            return None, None
+        raw_age = max(0.0, now_val - sval)
+        return raw_age, round(raw_age, 1)
+
+    low_dict = lowstate_raw if isinstance(lowstate_raw, dict) else None
+    sport_dict = sportstate_raw if isinstance(sportstate_raw, dict) else None
+
+    low_received = low_dict is not None
+    sport_received = sport_dict is not None
+
+    low_age_raw, low_age = _calc_age(lowstate_stamp) if low_received else (None, None)
+    sport_age_raw, sport_age = _calc_age(sportstate_stamp) if sport_received else (None, None)
+
+    low_online = bool(
+        available and low_received and (low_age_raw is not None) and (low_age_raw <= stale_val)
+    )
+    sport_online = bool(
+        available and sport_received and (sport_age_raw is not None) and (sport_age_raw <= stale_val)
+    )
+
+    soc: Optional[int] = _safe_int(low_dict.get('soc')) if low_dict is not None else None
+    power_v: Optional[float] = (
+        _safe_finite_float(low_dict.get('power_v'), 2) if low_dict is not None else None
+    )
+    bms_status: Optional[int] = (
+        _safe_int(low_dict.get('bms_status')) if low_dict is not None else None
+    )
+    bms_status_label: Optional[str] = (
+        _BMS_STATUS_LABELS.get(bms_status, '状态码 %d' % bms_status)
+        if bms_status is not None
+        else None
+    )
+    imu_temp_c: Optional[int] = (
+        _safe_int(low_dict.get('imu_temp_c')) if low_dict is not None else None
+    )
+
+    motor_temps_c: List[int] = []
+    if low_dict is not None:
+        raw_temps = low_dict.get('motor_temps_c')
+        if isinstance(raw_temps, (list, tuple)):
+            for item in raw_temps[:12]:
+                t_val = _safe_int(item)
+                if t_val is not None:
+                    motor_temps_c.append(t_val)
+
+    if motor_temps_c:
+        motor_max: Optional[int] = max(motor_temps_c)
+        motor_min: Optional[int] = min(motor_temps_c)
+        motor_delta: Optional[int] = motor_max - motor_min
+    else:
+        motor_max = None
+        motor_min = None
+        motor_delta = None
+
+    mode: Optional[int] = _safe_int(sport_dict.get('mode')) if sport_dict is not None else None
+    gait_type: Optional[int] = (
+        _safe_int(sport_dict.get('gait_type')) if sport_dict is not None else None
+    )
+    body_height_m: Optional[float] = (
+        _safe_finite_float(sport_dict.get('body_height_m'), 3) if sport_dict is not None else None
+    )
+    state_id: Optional[int] = (
+        _safe_int(sport_dict.get('state_id')) if sport_dict is not None else None
+    )
+    state_id_label: Optional[str] = (
+        _SPORT_STATE_ID_LABELS.get(state_id, 'ID %d' % state_id)
+        if state_id is not None
+        else None
+    )
+
+    battery_level = 'unknown'
+    motor_level = 'unknown'
+    motor_delta_warn = False
+    err_warnings: List[str] = []
+    warn_warnings: List[str] = []
+    soft_notes: List[str] = []
+
+    if not available:
+        level = 'unavailable'
+        summary = '未检测到 unitree_go 消息包'
+    elif not low_online and not sport_online:
+        level = 'offline'
+        summary = '数据超时' if (low_received or sport_received) else '未连接'
+    else:
+        level_rank = 0  # 0: ok, 1: warn, 2: err
+
+        if low_online:
+            if bms_status == 11 or (soc is not None and soc <= _SOC_ERR_MAX):
+                battery_level = 'err'
+                level_rank = max(level_rank, 2)
+            elif soc is not None and soc <= _SOC_WARN_MAX:
+                battery_level = 'warn'
+                level_rank = max(level_rank, 1)
+            elif soc is not None or bms_status is not None:
+                battery_level = 'ok'
+
+            if bms_status == 11:
+                err_warnings.append('BMS 告警 (11)')
+            if soc is not None and soc <= _SOC_ERR_MAX:
+                err_warnings.append('电量严重不足: %d%%' % soc)
+            elif soc is not None and soc <= _SOC_WARN_MAX:
+                warn_warnings.append('电量偏低: %d%%' % soc)
+
+            if motor_max is not None:
+                if motor_max >= _MOTOR_TEMP_ERR_MIN:
+                    motor_level = 'err'
+                    level_rank = max(level_rank, 2)
+                    err_warnings.append('电机过热: %d°C' % motor_max)
+                elif motor_max >= _MOTOR_TEMP_WARN_MIN:
+                    motor_level = 'warn'
+                    level_rank = max(level_rank, 1)
+                    warn_warnings.append('电机偏热: %d°C' % motor_max)
+                else:
+                    motor_level = 'ok'
+
+                if motor_delta is not None and motor_delta >= _MOTOR_TEMP_DELTA_WARN_MIN:
+                    motor_delta_warn = True
+                    soft_notes.append('电机温差较大: %d°C（留意单腿承重偏置）' % motor_delta)
+        else:
+            warn_warnings.append('底层数据超时' if low_received else '未收到底层数据')
+            level_rank = max(level_rank, 1)
+
+        if not sport_online:
+            warn_warnings.append('运控数据超时' if sport_received else '未收到运控数据')
+            level_rank = max(level_rank, 1)
+
+        warnings = err_warnings + warn_warnings
+        level = 'err' if level_rank >= 2 else ('warn' if level_rank == 1 else 'ok')
+        summary = warnings[0] if warnings else '状态正常'
+
+    if available and (low_online or sport_online):
+        final_warnings = warnings
+    else:
+        final_warnings = []
+
+    return {
+        'available': available,
+        'level': level,
+        'summary': summary,
+        'warnings': final_warnings,
+        'soft_notes': soft_notes,
+        'stale_sec': round(stale_val, 2),
+        'lowstate': {
+            'topic': str(lowstate_topic),
+            'received': low_received,
+            'online': low_online,
+            'age_sec': low_age,
+            'soc': soc,
+            'power_v': power_v,
+            'bms_status': bms_status,
+            'bms_status_label': bms_status_label,
+            'battery_level': battery_level,
+            'imu_temp_c': imu_temp_c,
+            'motor_temps_c': motor_temps_c,
+            'motor_max_temp_c': motor_max,
+            'motor_min_temp_c': motor_min,
+            'motor_temp_delta_c': motor_delta,
+            'motor_temp_level': motor_level,
+            'motor_temp_delta_warn': motor_delta_warn,
+        },
+        'sportstate': {
+            'topic': str(sportstate_topic),
+            'received': sport_received,
+            'online': sport_online,
+            'age_sec': sport_age,
+            'mode': mode,
+            'gait_type': gait_type,
+            'body_height_m': body_height_m,
+            'state_id': state_id,
+            'state_id_label': state_id_label,
+        },
+    }
 
 
 def validate_map_name(raw_name: Any) -> str:
@@ -362,6 +622,10 @@ class WebMonitorNode(Node):
         self.declare_parameter('max_trail_points', 600)
         self.declare_parameter('trail_min_dist', 0.08)
         self.declare_parameter('ws_root', '')
+        self.declare_parameter('lowstate_topic', _DEFAULT_LOWSTATE_TOPIC)
+        self.declare_parameter('sportstate_topic', _DEFAULT_SPORTSTATE_TOPIC)
+        self.declare_parameter('robot_state_max_hz', _DEFAULT_ROBOT_STATE_MAX_HZ)
+        self.declare_parameter('robot_state_stale_sec', _DEFAULT_ROBOT_STATE_STALE_SEC)
 
         self.host: str = str(self.get_parameter('host').value).strip() or '0.0.0.0'
         self.port: int = int(self.get_parameter('port').value)
@@ -375,6 +639,17 @@ class WebMonitorNode(Node):
         self.max_trail_points: int = max(10, int(self.get_parameter('max_trail_points').value))
         self.trail_min_dist: float = max(0.01, float(self.get_parameter('trail_min_dist').value))
         self.ws_root: Optional[str] = _resolve_ws_root(str(self.get_parameter('ws_root').value))
+        self._lowstate_topic: str = (
+            str(self.get_parameter('lowstate_topic').value).strip() or _DEFAULT_LOWSTATE_TOPIC
+        )
+        self._sportstate_topic: str = (
+            str(self.get_parameter('sportstate_topic').value).strip() or _DEFAULT_SPORTSTATE_TOPIC
+        )
+        robot_state_max_hz = max(0.2, float(self.get_parameter('robot_state_max_hz').value))
+        self._robot_state_min_interval: float = 1.0 / robot_state_max_hz
+        self._robot_state_stale_sec: float = max(
+            0.5, float(self.get_parameter('robot_state_stale_sec').value)
+        )
 
         self._lock = threading.Lock()
         self._map_save_lock = threading.Lock()
@@ -414,6 +689,12 @@ class WebMonitorNode(Node):
         }
         self._safety_status: str = 'UNKNOWN'
         self._rtk_status: Dict[str, Any] = {'mode': 'DISABLED'}
+        self._lowstate_throttle_mono: float = 0.0
+        self._sportstate_throttle_mono: float = 0.0
+        self._lowstate_raw: Optional[Dict[str, Any]] = None
+        self._lowstate_stamp: Optional[float] = None
+        self._sportstate_raw: Optional[Dict[str, Any]] = None
+        self._sportstate_stamp: Optional[float] = None
 
         latched_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -431,6 +712,12 @@ class WebMonitorNode(Node):
             durability=DurabilityPolicy.VOLATILE,
             history=HistoryPolicy.KEEP_LAST,
             depth=10,
+        )
+        robot_state_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1,
         )
 
         # Subscriptions
@@ -455,6 +742,24 @@ class WebMonitorNode(Node):
         self.robot_pose_sub = self.create_subscription(
             String, '/robot/pose', self._on_robot_pose, cmd_qos
         )
+        self.lowstate_sub = (
+            self.create_subscription(
+                LowState, self._lowstate_topic, self._on_lowstate, robot_state_qos
+            )
+            if LowState is not None
+            else None
+        )
+        self.sportstate_sub = (
+            self.create_subscription(
+                SportModeState, self._sportstate_topic, self._on_sportstate, robot_state_qos
+            )
+            if SportModeState is not None
+            else None
+        )
+        if LowState is None or SportModeState is None:
+            self.get_logger().warn(
+                'unitree_go messages unavailable; robot hardware status disabled.'
+            )
 
         # Publishers
         self.init_pose_json_pub = self.create_publisher(
@@ -626,6 +931,60 @@ class WebMonitorNode(Node):
         except Exception:
             pass
 
+    def _on_lowstate(self, msg: Any) -> None:
+        now = time.monotonic()
+        if (
+            self._lowstate_stamp is not None
+            and (now - self._lowstate_throttle_mono) < self._robot_state_min_interval
+        ):
+            return
+        try:
+            soc = int(msg.bms_state.soc)
+            bms_status = int(msg.bms_state.status)
+            power_v = _safe_finite_float(msg.power_v, 2)
+            imu_temp_c = _safe_int(msg.imu_state.temperature)
+            motor_temps_c: List[int] = []
+            motor_list = getattr(msg, 'motor_state', None)
+            if motor_list is not None:
+                for motor in list(motor_list)[:12]:
+                    t_val = _safe_int(getattr(motor, 'temperature', None))
+                    if t_val is not None:
+                        motor_temps_c.append(t_val)
+            raw_payload: Dict[str, Any] = {
+                'soc': soc,
+                'bms_status': bms_status,
+                'power_v': power_v,
+                'imu_temp_c': imu_temp_c,
+                'motor_temps_c': motor_temps_c,
+            }
+            self._lowstate_throttle_mono = now
+            with self._lock:
+                self._lowstate_raw = raw_payload
+                self._lowstate_stamp = now
+        except Exception:
+            pass
+
+    def _on_sportstate(self, msg: Any) -> None:
+        now = time.monotonic()
+        if (
+            self._sportstate_stamp is not None
+            and (now - self._sportstate_throttle_mono) < self._robot_state_min_interval
+        ):
+            return
+        try:
+            raw_payload: Dict[str, Any] = {
+                'mode': int(msg.mode),
+                'gait_type': int(msg.gait_type),
+                'body_height_m': _safe_finite_float(msg.body_height, 3),
+                'state_id': int(msg.error_code),
+            }
+            self._sportstate_throttle_mono = now
+            with self._lock:
+                self._sportstate_raw = raw_payload
+                self._sportstate_stamp = now
+        except Exception:
+            pass
+
     def _on_tf_timer(self) -> None:
         tf_msg = None
         used_frame = ''
@@ -720,7 +1079,14 @@ class WebMonitorNode(Node):
                 'explored_area_m2': 0.0,
             }
 
-            return {
+            lowstate_raw = dict(self._lowstate_raw) if self._lowstate_raw is not None else None
+            lowstate_stamp = self._lowstate_stamp
+            sportstate_raw = (
+                dict(self._sportstate_raw) if self._sportstate_raw is not None else None
+            )
+            sportstate_stamp = self._sportstate_stamp
+
+            telemetry_payload: Dict[str, Any] = {
                 'server_time': round(time.time(), 3),
                 'map_meta': map_meta,
                 'pose': dict(self._pose),
@@ -740,6 +1106,19 @@ class WebMonitorNode(Node):
                     'map_saving': map_saving,
                 },
             }
+
+        telemetry_payload['robot_status'] = summarize_robot_status(
+            unitree_available=(LowState is not None and SportModeState is not None),
+            lowstate_raw=lowstate_raw,
+            lowstate_stamp=lowstate_stamp,
+            sportstate_raw=sportstate_raw,
+            sportstate_stamp=sportstate_stamp,
+            now_mono=now_mono,
+            lowstate_topic=self._lowstate_topic,
+            sportstate_topic=self._sportstate_topic,
+            stale_sec=self._robot_state_stale_sec,
+        )
+        return telemetry_payload
 
     def clear_trail(self) -> Dict[str, Any]:
         with self._lock:
