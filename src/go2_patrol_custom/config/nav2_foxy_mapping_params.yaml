@@ -56,22 +56,22 @@ controller_server:
       debug_trajectory_details: False
       min_vel_x: 0.0
       min_vel_y: -0.15
-      max_vel_x: 0.35
+      max_vel_x: 0.40
       max_vel_y: 0.15
-      max_vel_theta: 0.55
+      max_vel_theta: 0.65
       min_speed_xy: 0.15
-      max_speed_xy: 0.35
+      max_speed_xy: 0.40
       min_speed_theta: 0.25
       acc_lim_x: 1.0
       acc_lim_y: 0.5
-      acc_lim_theta: 1.5
+      acc_lim_theta: 2.0
       decel_lim_x: -1.5
       decel_lim_y: -0.8
-      decel_lim_theta: -1.8
+      decel_lim_theta: -2.0
       vx_samples: 18
       vy_samples: 5
       vtheta_samples: 19
-      sim_time: 2.8
+      sim_time: 2.5
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.3
@@ -202,6 +202,6 @@ recoveries_server:
     transform_timeout: 0.2
     use_sim_time: False
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.50
+    max_rotational_vel: 0.60
     min_rotational_vel: 0.35
-    rotational_acc_lim: 1.2
+    rotational_acc_lim: 1.5
