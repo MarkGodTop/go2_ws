@@ -21,7 +21,7 @@
         <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
         <RoundRobin name="WaitOrBackUp">
           <Wait wait_duration="2" server_timeout="500"/>
-          <BackUp backup_dist="0.25" backup_speed="0.12" server_timeout="500"/>
+          <BackUp backup_dist="0.20" backup_speed="0.18" server_timeout="500"/>
         </RoundRobin>
       </SequenceStar>
     </RecoveryNode>

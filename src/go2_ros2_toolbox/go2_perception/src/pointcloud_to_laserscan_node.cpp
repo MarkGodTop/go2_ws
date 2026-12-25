@@ -119,31 +119,15 @@ void PointCloudToLaserScanNode::subscriptionListenerThreadLoop()
 {
   rclcpp::Context::SharedPtr context = this->get_node_base_interface()->get_context();
 
+  // Subscribe once instead of re-subscribing every 100 ms, which tore down and
+  // recreated the RELIABLE DDS subscription at 10 Hz causing /scan hz jitter.
+  rclcpp::SensorDataQoS qos;
+  qos.keep_last(input_queue_size_);
+  qos.reliable();
+  sub_.subscribe(this, "cloud_in", qos.get_rmw_qos_profile());
+
   const std::chrono::milliseconds timeout(100);
   while (rclcpp::ok(context) && alive_.load()) {
-    // int subscription_count = pub_->get_subscription_count() +
-    //   pub_->get_intra_process_subscription_count();
-    // if (subscription_count > 0) {
-    //   if (!sub_.getSubscriber()) {
-    //     RCLCPP_INFO(
-    //       this->get_logger(),
-    //       "Got a subscriber to laserscan, starting pointcloud subscriber");
-    //     rclcpp::SensorDataQoS qos;
-    //     qos.keep_last(input_queue_size_);
-    //     qos.reliable();
-    //     sub_.subscribe(this, "cloud_in", qos.get_rmw_qos_profile());
-    //   }
-    // } else if (sub_.getSubscriber()) {
-    //   RCLCPP_INFO(
-    //     this->get_logger(),
-    //     "No subscribers to laserscan, shutting down pointcloud subscriber");
-    //   sub_.unsubscribe();
-    // }
-
-    rclcpp::SensorDataQoS qos;
-    qos.keep_last(input_queue_size_);
-    qos.reliable();
-    sub_.subscribe(this, "cloud_in", qos.get_rmw_qos_profile());
     rclcpp::Event::SharedPtr event = this->get_graph_event();
     this->wait_for_graph_change(event, timeout);
   }
@@ -187,7 +171,9 @@ void PointCloudToLaserScanNode::cloudCallback(
 
   // Transform cloud if necessary
   if (scan_msg->header.frame_id != cloud_msg->header.frame_id) {
-    std::cout << "Transforming point cloud from " << cloud_msg->header.frame_id << " to " << scan_msg->header.frame_id << std::endl;
+    RCLCPP_DEBUG_STREAM(
+      this->get_logger(),
+      "Transforming point cloud from " << cloud_msg->header.frame_id << " to " << scan_msg->header.frame_id);
     try {
       auto cloud = std::make_shared<sensor_msgs::msg::PointCloud2>();
       tf2_->transform(*cloud_msg, *cloud, target_frame_, tf2::durationFromSec(tolerance_));
