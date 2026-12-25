@@ -76,19 +76,21 @@ else
   echo "go2_ros2_toolbox already exists, skipping clone."
 fi
 
-# Idempotently throttle upstream cloud_accumulation from 50 Hz to 15 Hz to match Go2 L1 LiDAR
+# Check cloud_accumulation.cpp (prefer event-driven max_clouds implementation)
 CLOUD_ACC_CPP="${WS_ROOT}/src/go2_ros2_toolbox/go2_perception/src/cloud_accumulation.cpp"
 if [ -f "${CLOUD_ACC_CPP}" ]; then
-  if grep -q 'rclcpp::Rate rate(50\.0);' "${CLOUD_ACC_CPP}"; then
+  if grep -q 'max_clouds' "${CLOUD_ACC_CPP}"; then
+    echo "[OK] cloud_accumulation.cpp already uses event-driven max_clouds window."
+  elif grep -q 'rclcpp::Rate rate(50\.0);' "${CLOUD_ACC_CPP}"; then
     sed -i 's/rclcpp::Rate rate(50\.0);/rclcpp::Rate rate(15.0);/' "${CLOUD_ACC_CPP}"
     echo "[PATCH] Patched cloud_accumulation.cpp publish rate: 50.0 Hz -> 15.0 Hz."
   elif grep -q 'rclcpp::Rate rate(15\.0);' "${CLOUD_ACC_CPP}"; then
     echo "[OK] cloud_accumulation.cpp publish rate is already 15.0 Hz."
   else
-    echo "[WARN] Expected 'rclcpp::Rate rate(50.0);' not found in ${CLOUD_ACC_CPP}; skipping auto-patch." >&2
+    echo "[WARN] Expected rate/max_clouds pattern not found in ${CLOUD_ACC_CPP}; skipping auto-patch." >&2
   fi
 else
-  echo "[WARN] ${CLOUD_ACC_CPP} not found; skipping 15 Hz patch." >&2
+  echo "[WARN] ${CLOUD_ACC_CPP} not found; skipping cloud_accumulation check." >&2
 fi
 
 echo "[5/6] Building ROS 2 workspace..."
@@ -99,6 +101,12 @@ source "${WS_ROOT}/scripts/env_foxy_cyclonedds.sh"
   colcon build --symlink-install --cmake-args -DCMAKE_BUILD_TYPE=Release
 )
 
-echo "[6/6] Done! Recommended one-time host tuning on Go2 EDU:"
+echo "[6/6] Persisting UDP receive buffer sysctl for Go2 L2 PointCloud2 + CycloneDDS..."
+sudo tee /etc/sysctl.d/99-go2-cyclonedds.conf > /dev/null <<'EOF'
+net.core.rmem_max = 10485760
+net.core.rmem_default = 2097152
+net.ipv4.ipfrag_high_thresh = 16777216
+EOF
+sudo sysctl --system >/dev/null
+echo "[OK] Done! Optional Jetson power mode tuning on Go2 EDU:"
 echo "  sudo nvpmodel -m 0"
-echo "  sudo sysctl -w net.core.rmem_max=52428800 net.core.rmem_default=26214400"

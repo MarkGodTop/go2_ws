@@ -21,7 +21,8 @@
         <ClearEntireCostmap name="ClearGlobalCostmap-Subtree" service_name="global_costmap/clear_entirely_global_costmap"/>
         <RoundRobin name="WaitOrBackUp">
           <Wait wait_duration="2" server_timeout="500"/>
-          <BackUp backup_dist="0.20" backup_speed="0.18" server_timeout="500"/>
+          <!-- ROS 2 Foxy nav2_recoveries/BackUp uses the sign of backup_dist to set reverse direction -->
+          <BackUp backup_dist="-0.20" backup_speed="0.20" server_timeout="500"/>
         </RoundRobin>
       </SequenceStar>
     </RecoveryNode>

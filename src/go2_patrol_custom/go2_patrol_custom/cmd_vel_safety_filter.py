@@ -147,7 +147,8 @@ class CmdVelSafetyFilter(Node):
             return
 
         # 2. Velocity clamp (min_vx controls low-speed reverse; defaults to 0.0 for standalone safety)
-        vx = clamp(float(self.last_cmd.linear.x), min_vx, max_vx)
+        raw_vx = float(self.last_cmd.linear.x)
+        vx = clamp(raw_vx, min_vx, max_vx)
         vy = clamp(float(self.last_cmd.linear.y), -max_vy, max_vy)
         wz = clamp(float(self.last_cmd.angular.z), -max_wz, max_wz)
 
@@ -168,6 +169,8 @@ class CmdVelSafetyFilter(Node):
         elif self.front_blocked and vx > 0.0:
             vx = 0.0
             self._publish_status('FRONT_STOP_ALLOW_TURN (dist=%.2fm)' % self.nearest_front_dist)
+        elif raw_vx < 0.0 and vx == 0.0 and vy == 0.0 and wz == 0.0:
+            self._publish_status('REVERSE_CLAMPED_ZERO (min_vx=%.2f)' % min_vx)
         else:
             self._publish_status('OK')
 

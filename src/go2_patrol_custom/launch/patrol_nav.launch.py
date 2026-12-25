@@ -99,16 +99,45 @@ def generate_launch_description():
         pass
 
     try:
-        pkg_go2_perception = get_package_share_directory('go2_perception')
-        go2_pointcloud_launch = os.path.join(
-            pkg_go2_perception, 'launch', 'go2_pointcloud_process.launch.py'
-        )
-        actions.append(
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(go2_pointcloud_launch),
+        get_package_share_directory('go2_perception')
+        actions.extend([
+            Node(
+                package='go2_perception',
+                executable='cloud_accumulation',
+                name='cloud_accumulation',
                 condition=IfCondition(start_driver),
-            )
-        )
+                remappings=[('cloud', '/trans_cloud')],
+                parameters=[{
+                    'max_clouds': 4,
+                    'min_z': 0.22,
+                    'max_z': 1.0,
+                }],
+            ),
+            Node(
+                package='go2_perception',
+                executable='pointcloud_to_laserscan_node',
+                name='pointcloud_to_laserscan_node',
+                condition=IfCondition(start_driver),
+                remappings=[
+                    ('cloud_in', '/trans_cloud'),
+                    ('scan', '/scan'),
+                ],
+                parameters=[{
+                    'target_frame': 'base_link',
+                    'transform_tolerance': 0.15,
+                    'min_height': -0.08,
+                    'max_height': 0.90,
+                    'angle_min': -3.14,
+                    'angle_max': 3.14,
+                    'angle_increment': 0.01745,
+                    'scan_time': 0.065,
+                    'range_min': 0.25,
+                    'range_max': 16.0,
+                    'use_inf': True,
+                    'inf_epsilon': 1.0,
+                }],
+            ),
+        ])
     except Exception:
         pass
 

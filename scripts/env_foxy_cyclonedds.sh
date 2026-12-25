@@ -40,4 +40,16 @@ if [ "${_GO2_HAD_NOUNSET}" -eq 1 ]; then
 fi
 unset _GO2_HAD_NOUNSET
 
-export CYCLONEDDS_URI="<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"${GO2_NET_IFACE}\" priority=\"default\" multicast=\"default\" /></Interfaces></General></Domain></CycloneDDS>"
+_GO2_CYCLONE_INTERNAL=""
+if [ -r /proc/sys/net/core/rmem_max ]; then
+  _GO2_RMEM_MAX="$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)"
+  if [ "${_GO2_RMEM_MAX}" -ge 10485760 ] 2>/dev/null; then
+    _GO2_CYCLONE_INTERNAL="<Internal><SocketReceiveBufferSize min=\"10MB\"/></Internal>"
+  else
+    echo "[WARN] net.core.rmem_max=${_GO2_RMEM_MAX} (<10MB); /utlidar/cloud_deskewed may drop UDP frames. Apply /etc/sysctl.d/99-go2-cyclonedds.conf." >&2
+  fi
+  unset _GO2_RMEM_MAX
+fi
+
+export CYCLONEDDS_URI="<CycloneDDS><Domain><General><Interfaces><NetworkInterface name=\"${GO2_NET_IFACE}\" priority=\"default\" multicast=\"default\" /></Interfaces></General>${_GO2_CYCLONE_INTERNAL}</Domain></CycloneDDS>"
+unset _GO2_CYCLONE_INTERNAL
