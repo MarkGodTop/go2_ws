@@ -56,22 +56,22 @@ controller_server:
       debug_trajectory_details: False
       min_vel_x: 0.0
       min_vel_y: -0.15
-      max_vel_x: 0.40
+      max_vel_x: 0.35
       max_vel_y: 0.15
-      max_vel_theta: 0.80
+      max_vel_theta: 0.55
       min_speed_xy: 0.15
-      max_speed_xy: 0.40
+      max_speed_xy: 0.35
       min_speed_theta: 0.25
       acc_lim_x: 1.0
       acc_lim_y: 0.5
-      acc_lim_theta: 2.5
+      acc_lim_theta: 1.5
       decel_lim_x: -1.5
       decel_lim_y: -0.8
-      decel_lim_theta: -2.5
+      decel_lim_theta: -1.8
       vx_samples: 18
       vy_samples: 5
       vtheta_samples: 19
-      sim_time: 2.0
+      sim_time: 2.8
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.3
@@ -84,10 +84,10 @@ controller_server:
       Oscillation.oscillation_reset_angle: 0.2
       Oscillation.oscillation_reset_time: 1.5
       BaseObstacle.scale: 0.08
-      PathAlign.scale: 24.0
-      PathAlign.forward_point_distance: 0.30
-      GoalAlign.scale: 24.0
-      GoalAlign.forward_point_distance: 0.30
+      PathAlign.scale: 22.0
+      PathAlign.forward_point_distance: 0.25
+      GoalAlign.scale: 28.0
+      GoalAlign.forward_point_distance: 0.25
       PathDist.scale: 28.0
       GoalDist.scale: 20.0
       RotateToGoal.scale: 24.0
@@ -202,6 +202,6 @@ recoveries_server:
     transform_timeout: 0.2
     use_sim_time: False
     simulate_ahead_time: 2.0
-    max_rotational_vel: 0.75
+    max_rotational_vel: 0.50
     min_rotational_vel: 0.35
-    rotational_acc_lim: 2.0
+    rotational_acc_lim: 1.2
