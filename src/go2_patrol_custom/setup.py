@@ -29,6 +29,7 @@ setup(
             'nav_task_executor = go2_patrol_custom.nav_task_executor:main',
             'rtk_fix_gate = go2_patrol_custom.rtk_fix_gate:main',
             'voxel_grid_mapper = go2_patrol_custom.voxel_grid_mapper:main',
+            'voxel_localizer = go2_patrol_custom.voxel_localizer:main',
             'web_monitor_server = go2_patrol_custom.web_monitor_server:main',
         ],
     },

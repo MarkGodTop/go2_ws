@@ -122,7 +122,7 @@ class MapAssetsManager(Node):
 
         self.raw_map_msg: Optional[OccupancyGrid] = None
         self.raw_map_array: Optional[np.ndarray] = None
-        self.rtk_status: str = 'DISABLED' if self.localization_mode == 'amcl' else 'NO_FIX'
+        self.rtk_status: str = 'NO_FIX' if self.localization_mode == 'rtk_ekf' else 'DISABLED'
         self._tf_warned: bool = False
 
         latched_qos = QoSProfile(

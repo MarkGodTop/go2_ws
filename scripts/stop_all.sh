@@ -57,6 +57,7 @@ STRAY_PATTERNS=(
   "ekf_node"
   "cmd_vel_safety_filter"
   "voxel_grid_mapper"
+  "voxel_localizer"
   "async_slam_toolbox_node"
   "nav2_amcl"
   "nav2_map_server"

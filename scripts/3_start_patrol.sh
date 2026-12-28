@@ -50,6 +50,7 @@ if [ "${1:-}" = "stop" ]; then
     "navsat_transform_node"
     "ekf_node"
     "cmd_vel_safety_filter"
+    "voxel_localizer"
     "nav2_amcl"
     "nav2_map_server"
     "nav2_controller"

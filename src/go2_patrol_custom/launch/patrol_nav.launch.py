@@ -34,8 +34,10 @@ def generate_launch_description():
     autostart = LaunchConfiguration('autostart')
     scan_topic = LaunchConfiguration('scan_topic')
 
+    is_voxel = IfCondition(PythonExpression(["'", localization_mode, "' == 'voxel'"]))
     is_amcl = IfCondition(PythonExpression(["'", localization_mode, "' == 'amcl'"]))
     is_rtk_ekf = IfCondition(PythonExpression(["'", localization_mode, "' == 'rtk_ekf'"]))
+    is_non_amcl = IfCondition(PythonExpression(["'", localization_mode, "' != 'amcl'"]))
     rtk_enabled_expr = PythonExpression(["'", localization_mode, "' == 'rtk_ekf'"])
 
     configured_params = RewrittenYaml(
@@ -70,8 +72,8 @@ def generate_launch_description():
         ),
         DeclareLaunchArgument(
             'localization_mode',
-            default_value='amcl',
-            description='Localization backend: amcl or rtk_ekf',
+            default_value='voxel',
+            description='Localization backend: voxel (default smooth 3D scan-to-map), amcl, or rtk_ekf',
         ),
         DeclareLaunchArgument('rtk_params_file', default_value=default_rtk_params),
         DeclareLaunchArgument('set_initial_pose', default_value='false'),
@@ -150,6 +152,56 @@ def generate_launch_description():
         parameters=[configured_params],
     )
 
+    # --- Voxel 3D Scan-to-Map Localization Mode (default, teleport-free) ---
+    voxel_localizer = Node(
+        package='go2_patrol_custom',
+        executable='voxel_localizer',
+        name='voxel_localizer',
+        output='screen',
+        condition=is_voxel,
+        parameters=[
+            {
+                'use_sim_time': use_sim_time,
+                'cloud_topic': '/utlidar/cloud_deskewed',
+                'pose_topic': '/utlidar/robot_pose',
+                'map_topic': '/map',
+                'initialpose_topic': '/initialpose',
+                'map_frame': 'map',
+                'odom_frame': 'odom',
+                'set_initial_pose': ParameterValue(set_initial_pose, value_type=bool),
+                'initial_pose.x': ParameterValue(initial_pose_x, value_type=float),
+                'initial_pose.y': ParameterValue(initial_pose_y, value_type=float),
+                'initial_pose.yaw': ParameterValue(initial_pose_yaw, value_type=float),
+                'tf_publish_rate_hz': 20.0,
+                'tf_future_offset_sec': 0.15,
+                'match_interval_sec': 0.20,
+                'obstacle_min_z': 0.18,
+                'obstacle_max_z': 1.35,
+                'min_range': 0.25,
+                'max_range': 13.5,
+                'downsample_cell_m': 0.10,
+                'max_scan_points': 320,
+                'min_scan_points': 20,
+                'sigma_m': 0.15,
+                'max_likelihood_dist_m': 0.65,
+                'track_xy_cells': 4,
+                'track_yaw_deg': 4.0,
+                'track_yaw_step_deg': 2.0,
+                'init_xy_cells': 12,
+                'init_yaw_deg': 16.0,
+                'init_yaw_step_deg': 2.0,
+                'prior_xy_weight': 22.0,
+                'prior_yaw_weight': 120.0,
+                'min_match_score': 30.0,
+                'min_score_gain': 1.2,
+                'alpha_xy': 0.45,
+                'alpha_yaw': 0.35,
+                'max_step_xy_m': 0.08,
+                'max_step_yaw_rad': 0.035,
+            }
+        ],
+    )
+
     # --- AMCL Localization Mode ---
     amcl = Node(
         package='nav2_amcl',
@@ -181,13 +233,13 @@ def generate_launch_description():
         ],
     )
 
-    # --- RTK + EKF Localization Mode (reserved for outdoor deployment) ---
+    # --- Map-Server-Only Lifecycle Manager (used by voxel & rtk_ekf modes) ---
     lifecycle_localization_rtk = Node(
         package='nav2_lifecycle_manager',
         executable='lifecycle_manager',
         name='lifecycle_manager_localization',
         output='screen',
-        condition=is_rtk_ekf,
+        condition=is_non_amcl,
         parameters=[
             {'use_sim_time': use_sim_time},
             {'autostart': autostart},
@@ -351,6 +403,7 @@ def generate_launch_description():
 
     actions.extend([
         map_server,
+        voxel_localizer,
         amcl,
         lifecycle_localization_amcl,
         lifecycle_localization_rtk,
