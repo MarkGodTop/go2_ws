@@ -28,6 +28,7 @@ setup(
             'map_assets_manager = go2_patrol_custom.map_assets_manager:main',
             'nav_task_executor = go2_patrol_custom.nav_task_executor:main',
             'rtk_fix_gate = go2_patrol_custom.rtk_fix_gate:main',
+            'voxel_grid_mapper = go2_patrol_custom.voxel_grid_mapper:main',
             'web_monitor_server = go2_patrol_custom.web_monitor_server:main',
         ],
     },

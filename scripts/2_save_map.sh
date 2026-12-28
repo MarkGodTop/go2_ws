@@ -26,9 +26,11 @@ MAP_PREFIX="${MAP_DIR}/${MAP_NAME}"
 echo "[INFO] Saving occupancy grid map to ${MAP_PREFIX}.{pgm,yaml} ..."
 ros2 run nav2_map_server map_saver_cli -f "${MAP_PREFIX}" --ros-args -p map_subscribe_transient_local:=true
 
-echo "[INFO] Also requesting slam_toolbox posegraph serialization (optional backup)..."
-ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph \
-  "{filename: '${MAP_PREFIX}'}" || echo "[WARN] Posegraph serialization skipped (service unavailable)."
+if ros2 service list 2>/dev/null | grep -qx "/slam_toolbox/serialize_map"; then
+  echo "[INFO] Also requesting slam_toolbox posegraph serialization (optional backup)..."
+  timeout 8s ros2 service call /slam_toolbox/serialize_map slam_toolbox/srv/SerializePoseGraph \
+    "{filename: '${MAP_PREFIX}'}" || echo "[WARN] Posegraph serialization skipped."
+fi
 
 echo "[OK] Map saved:"
 ls -lh "${MAP_PREFIX}".*

@@ -1857,7 +1857,7 @@
           btnSaveMap.style.display = 'inline-flex';
           btnSaveMap.disabled = !isOnline || mapSaving || !slamOnline;
           btnSaveMap.textContent = mapSaving ? '保存中...' : '保存地图';
-          btnSaveMap.title = !slamOnline ? '未检测到 slam_toolbox 节点' : '调用 scripts/2_save_map.sh 保存当前地图';
+          btnSaveMap.title = !slamOnline ? '未检测到建图节点' : '调用 scripts/2_save_map.sh 保存当前地图';
         }
 
         // Frame & pose badges

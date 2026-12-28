@@ -5,7 +5,7 @@ from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
 from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration
+from launch.substitutions import LaunchConfiguration, PythonExpression
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
@@ -18,6 +18,7 @@ def generate_launch_description():
     default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_and_recovery.xml')
 
     start_driver = LaunchConfiguration('start_driver')
+    mapper_mode = LaunchConfiguration('mapper_mode')
     slam_params_file = LaunchConfiguration('slam_params_file')
     use_sim_time = LaunchConfiguration('use_sim_time')
     enable_nav = LaunchConfiguration('enable_nav')
@@ -38,12 +39,19 @@ def generate_launch_description():
     )
 
     is_nav = IfCondition(enable_nav)
+    is_voxel_mapper = IfCondition(PythonExpression(["'", mapper_mode, "' == 'voxel'"]))
+    is_slam_toolbox = IfCondition(PythonExpression(["'", mapper_mode, "' == 'slam_toolbox'"]))
 
     declare_args = [
         DeclareLaunchArgument(
             'start_driver',
             default_value='true',
             description='Launch go2_core/go2_base.launch.py and go2_perception/go2_pointcloud_process.launch.py',
+        ),
+        DeclareLaunchArgument(
+            'mapper_mode',
+            default_value='voxel',
+            description='Mapping backend: voxel (3D /utlidar/cloud_deskewed hit-count 2D grid, default) or slam_toolbox',
         ),
         DeclareLaunchArgument(
             'slam_params_file',
@@ -102,9 +110,9 @@ def generate_launch_description():
                 condition=IfCondition(start_driver),
                 remappings=[('cloud', '/trans_cloud')],
                 parameters=[{
-                    'max_clouds': 6,
+                    'max_clouds': 4,
                     'min_z': 0.25,
-                    'max_z': 1.50,
+                    'max_z': 1.25,
                 }],
             ),
             Node(
@@ -120,13 +128,13 @@ def generate_launch_description():
                     'target_frame': 'base_link',
                     'transform_tolerance': 0.15,
                     'min_height': -0.5,
-                    'max_height': 1.6,
+                    'max_height': 1.5,
                     'angle_min': -3.14,
                     'angle_max': 3.14,
-                    'angle_increment': 0.012,
+                    'angle_increment': 0.0087,
                     'scan_time': 0.065,
                     'range_min': 0.25,
-                    'range_max': 7.5,
+                    'range_max': 12.0,
                     'use_inf': True,
                     'inf_epsilon': 1.0,
                 }],
@@ -135,11 +143,49 @@ def generate_launch_description():
     except Exception:
         pass
 
+    voxel_mapper_node = Node(
+        package='go2_patrol_custom',
+        executable='voxel_grid_mapper',
+        name='voxel_grid_mapper',
+        output='screen',
+        condition=is_voxel_mapper,
+        parameters=[
+            {
+                'use_sim_time': use_sim_time,
+                'cloud_topic': '/utlidar/cloud_deskewed',
+                'pose_topic': '/utlidar/robot_pose',
+                'map_topic': '/map',
+                'map_frame': 'map',
+                'odom_frame': 'odom',
+                'publish_static_map_odom_tf': True,
+                'resolution': 0.05,
+                'obstacle_min_z': 0.25,
+                'obstacle_max_z': 1.35,
+                'ground_min_z': -0.35,
+                'ground_max_z': 0.18,
+                'min_range': 0.30,
+                'max_occ_range': 10.0,
+                'max_free_range': 12.0,
+                'robot_clear_radius': 0.55,
+                'min_occ_hits': 3,
+                'strong_occ_hits': 8,
+                'min_free_hits': 1,
+                'min_occ_neighbors': 1,
+                'close_wall_gaps': True,
+                'free_fill_iters': 2,
+                'publish_rate_hz': 1.0,
+                'stationary_max_frames': 12,
+            }
+        ],
+    )
+    actions.append(voxel_mapper_node)
+
     slam_node = Node(
         package='slam_toolbox',
         executable='async_slam_toolbox_node',
         name='slam_toolbox',
         output='screen',
+        condition=is_slam_toolbox,
         parameters=[
             slam_params_file,
             {'use_sim_time': use_sim_time},

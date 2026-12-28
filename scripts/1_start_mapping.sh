@@ -3,7 +3,7 @@
 # Default enables low-speed Nav2 obstacle-avoidance navigation (enable_nav:=true) for Web click-to-map;
 # pass enable_nav:=false for pure manual teleop mapping without Nav2.
 # Usage:
-#   ./scripts/1_start_mapping.sh [enable_nav:=true|false] [start_driver:=true|false]
+#   ./scripts/1_start_mapping.sh [mapper_mode:=voxel|slam_toolbox] [enable_nav:=true|false] [start_driver:=true|false]
 #   ./scripts/1_start_mapping.sh stop
 set -euo pipefail
 
@@ -40,6 +40,7 @@ if [ "${1:-}" = "stop" ]; then
   fi
   MAPPING_STRAY_PATTERNS=(
     "mapping.launch.py"
+    "voxel_grid_mapper"
     "async_slam_toolbox_node"
     "nav_task_executor"
     "cmd_vel_safety_filter"

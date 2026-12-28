@@ -1039,7 +1039,10 @@ class WebMonitorNode(Node):
         executor_online = self.count_subscribers('/nav/task_cmd') > 0
         slam_online = False
         try:
-            slam_online = any(n.lstrip('/') == 'slam_toolbox' for n in self.get_node_names())
+            slam_online = any(
+                n.lstrip('/') in ('slam_toolbox', 'voxel_grid_mapper')
+                for n in self.get_node_names()
+            )
         except Exception:
             slam_online = False
         map_saving = bool(self._map_save_lock.locked())
