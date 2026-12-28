@@ -48,6 +48,7 @@ class CmdVelSafetyFilter(Node):
         self.declare_parameter('min_obstacle_points', 3)
         self.declare_parameter('min_valid_range', 0.18)
         self.declare_parameter('publish_rate_hz', 20.0)
+        self.declare_parameter('smooth_alpha', 0.40)
 
         cmd_in = self.get_parameter('cmd_vel_in').get_parameter_value().string_value
         cmd_out = self.get_parameter('cmd_vel_out').get_parameter_value().string_value
@@ -72,6 +73,9 @@ class CmdVelSafetyFilter(Node):
         self.full_blocked: bool = False
         self.nearest_front_dist: float = float('inf')
         self.last_status: str = ''
+        self._smooth_vx: float = 0.0
+        self._smooth_vy: float = 0.0
+        self._smooth_wz: float = 0.0
 
         period = 1.0 / max(1.0, rate_hz)
         self.timer = self.create_timer(period, self._on_timer)
@@ -142,6 +146,9 @@ class CmdVelSafetyFilter(Node):
 
         # 1. Watchdog check
         if self.last_cmd_time is None or (now - self.last_cmd_time) > wd_timeout:
+            self._smooth_vx = 0.0
+            self._smooth_vy = 0.0
+            self._smooth_wz = 0.0
             self.cmd_pub.publish(out)
             self._publish_status('IDLE_WATCHDOG_ZERO')
             return
@@ -152,31 +159,48 @@ class CmdVelSafetyFilter(Node):
         vy = clamp(float(self.last_cmd.linear.y), -max_vy, max_vy)
         wz = clamp(float(self.last_cmd.angular.z), -max_wz, max_wz)
 
-        # 3. Fresh scan guard
+        # 3. Fresh scan guard & safety stops (bypass smoothing for instant braking)
+        bypass_smooth = False
         scan_stale = (self.last_scan_time is None) or ((now - self.last_scan_time) > scan_timeout)
         if req_scan and scan_stale:
             vx = 0.0
+            bypass_smooth = True
             self._publish_status('SCAN_STALE_BLOCK_LINEAR_X')
         elif self.full_blocked:
             if vx > 0.0:
                 vx = 0.0
             vy = 0.0
             wz = 0.0
+            bypass_smooth = True
             if vx < 0.0:
                 self._publish_status('HARD_FULL_STOP_ALLOW_REVERSE (dist=%.2fm)' % self.nearest_front_dist)
             else:
                 self._publish_status('HARD_FULL_STOP (dist=%.2fm)' % self.nearest_front_dist)
         elif self.front_blocked and vx > 0.0:
             vx = 0.0
+            bypass_smooth = True
             self._publish_status('FRONT_STOP_ALLOW_TURN (dist=%.2fm)' % self.nearest_front_dist)
         elif raw_vx < 0.0 and vx == 0.0 and vy == 0.0 and wz == 0.0:
+            bypass_smooth = True
             self._publish_status('REVERSE_CLAMPED_ZERO (min_vx=%.2f)' % min_vx)
         else:
             self._publish_status('OK')
 
-        out.linear.x = vx
-        out.linear.y = vy
-        out.angular.z = wz
+        # 4. Gentle EMA smoothing on normal motion to eliminate DWB discrete velocity jitter
+        is_zero_cmd = (abs(vx) < 1e-4 and abs(vy) < 1e-4 and abs(wz) < 1e-4)
+        alpha = clamp(float(self.get_parameter('smooth_alpha').value), 0.05, 1.0)
+        if bypass_smooth or is_zero_cmd or alpha >= 0.999:
+            self._smooth_vx = vx
+            self._smooth_vy = vy
+            self._smooth_wz = wz
+        else:
+            self._smooth_vx += alpha * (vx - self._smooth_vx)
+            self._smooth_vy += alpha * (vy - self._smooth_vy)
+            self._smooth_wz += alpha * (wz - self._smooth_wz)
+
+        out.linear.x = self._smooth_vx
+        out.linear.y = self._smooth_vy
+        out.angular.z = self._smooth_wz
         self.cmd_pub.publish(out)
 
     def publish_zero(self) -> None:
