@@ -111,16 +111,16 @@ class VoxelGrid2DAccumulator:
         initial_size_m: float = 24.0,
         expand_step_m: float = 12.0,
         max_grid_cells: int = 4000,
-        obstacle_min_z: float = 0.30,
+        obstacle_min_z: float = 0.18,
         obstacle_max_z: float = 1.35,
-        ground_min_z: float = -0.35,
-        ground_max_z: float = 0.16,
-        min_range: float = 0.30,
+        ground_min_z: float = -0.25,
+        ground_max_z: float = 0.03,
+        min_range: float = 0.22,
         max_occ_range: float = 8.0,
         max_free_range: float = 10.0,
-        robot_clear_radius: float = 0.55,
-        log_odds_occ: int = 25,
-        log_odds_free: int = 15,
+        robot_clear_radius: float = 0.32,
+        log_odds_occ: int = 35,
+        log_odds_free: int = 8,
         log_odds_min: int = -60,
         log_odds_max: int = 120,
         occ_threshold: int = 70,
@@ -224,7 +224,7 @@ class VoxelGrid2DAccumulator:
         self._disk_dx = xx[disk].astype(np.int32)
         self._disk_dy = yy[disk].astype(np.int32)
 
-        core_cells = max(1, int(math.floor(0.24 * self.inv_res)))
+        core_cells = max(1, int(math.floor(0.15 * self.inv_res)))
         cyy, cxx = np.mgrid[-core_cells : core_cells + 1, -core_cells : core_cells + 1]
         cdisk = (cxx * cxx + cyy * cyy) <= (core_cells * core_cells)
         self._core_dx = cxx[cdisk].astype(np.int32)
@@ -412,32 +412,30 @@ class VoxelGrid2DAccumulator:
         return dx_m, dy_m
 
     def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
-        """Clear robot body core and gently mark immediate footprint as free."""
+        """Mark unseen cells under the robot footprint as free without erasing nearby walls."""
         r = self.robot_clear_radius
         self._ensure_bounds(rx_map - r, rx_map + r, ry_map - r, ry_map + r)
         cx = int(math.floor((rx_map - self.origin_x) * self.inv_res))
         cy = int(math.floor((ry_map - self.origin_y) * self.inv_res))
 
-        # Outer footprint disk: mark seen & decrement non-saturated cells
+        # Outer footprint disk: only initialize unseen/non-obstacle cells (never erode walls!)
         gx = cx + self._disk_dx
         gy = cy + self._disk_dy
         valid = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
         gx = gx[valid]
         gy = gy[valid]
         if gx.size > 0:
-            self.seen[gy, gx] = 1
-            cur = self.log_odds[gy, gx]
-            soft = cur < self.strong_occ_threshold
-            if np.any(soft):
-                sgx = gx[soft]
-                sgy = gy[soft]
-                self.log_odds[sgy, sgx] = np.maximum(
-                    self.log_odds[sgy, sgx].astype(np.int32) - self.log_odds_free,
-                    self.log_odds_min,
-                ).astype(np.int16)
+            non_occ = self.log_odds[gy, gx] <= 0
+            if np.any(non_occ):
+                fgx = gx[non_occ]
+                fgy = gy[non_occ]
+                self.seen[fgy, fgx] = 1
+                self.log_odds[fgy, fgx] = np.minimum(
+                    self.log_odds[fgy, fgx], np.int16(self.free_threshold)
+                )
             self.dirty = True
 
-        # Inner physical body core: cannot contain an obstacle when robot stands here
+        # Tight torso center (r <= 0.15 m): physically cannot overlap a real wall
         cgx = cx + self._core_dx
         cgy = cy + self._core_dy
         cvalid = (cgx >= 0) & (cgx < self.width) & (cgy >= 0) & (cgy < self.height)
@@ -709,18 +707,18 @@ if _ROS_AVAILABLE:
             self.declare_parameter('expand_step_m', 12.0)
             self.declare_parameter('max_grid_cells', 4000)
 
-            self.declare_parameter('obstacle_min_z', 0.30)
+            self.declare_parameter('obstacle_min_z', 0.18)
             self.declare_parameter('obstacle_max_z', 1.35)
-            self.declare_parameter('ground_min_z', -0.35)
-            self.declare_parameter('ground_max_z', 0.16)
+            self.declare_parameter('ground_min_z', -0.25)
+            self.declare_parameter('ground_max_z', 0.03)
 
-            self.declare_parameter('min_range', 0.30)
+            self.declare_parameter('min_range', 0.22)
             self.declare_parameter('max_occ_range', 8.0)
             self.declare_parameter('max_free_range', 10.0)
-            self.declare_parameter('robot_clear_radius', 0.55)
+            self.declare_parameter('robot_clear_radius', 0.32)
 
-            self.declare_parameter('log_odds_occ', 25)
-            self.declare_parameter('log_odds_free', 15)
+            self.declare_parameter('log_odds_occ', 35)
+            self.declare_parameter('log_odds_free', 8)
             self.declare_parameter('log_odds_min', -60)
             self.declare_parameter('log_odds_max', 120)
             self.declare_parameter('occ_threshold', 70)
