@@ -124,13 +124,15 @@ class VoxelGrid2DAccumulator:
         log_odds_min: int = -60,
         log_odds_max: int = 120,
         occ_threshold: int = 70,
-        strong_occ_threshold: int = 110,
+        strong_occ_threshold: int = 105,
         free_threshold: int = -20,
         min_occ_neighbors: int = 2,
         close_wall_gaps: bool = True,
         free_fill_iters: int = 2,
         crop_padding_cells: int = 20,
         track_robot_z: bool = False,
+        lock_confirmed_walls: bool = True,
+        free_erode_min_range: float = 0.85,
         enable_xy_alignment: bool = True,
         match_search_cells: int = 5,
         match_prior_weight: float = 0.08,
@@ -170,6 +172,8 @@ class VoxelGrid2DAccumulator:
         self.free_fill_iters = max(0, int(free_fill_iters))
         self.crop_padding_cells = max(2, int(crop_padding_cells))
         self.track_robot_z = bool(track_robot_z)
+        self.lock_confirmed_walls = bool(lock_confirmed_walls)
+        self.free_erode_min_range_sq = max(0.0, float(free_erode_min_range)) ** 2
 
         # Correlative XY scan-to-map alignment parameters
         self.enable_xy_alignment = bool(enable_xy_alignment)
@@ -435,16 +439,21 @@ class VoxelGrid2DAccumulator:
                 )
             self.dirty = True
 
-        # Tight torso center (r <= 0.15 m): physically cannot overlap a real wall
+        # Tight torso center (r <= 0.15 m): clear only non-locked cells
         cgx = cx + self._core_dx
         cgy = cy + self._core_dy
         cvalid = (cgx >= 0) & (cgx < self.width) & (cgy >= 0) & (cgy < self.height)
         cgx = cgx[cvalid]
         cgy = cgy[cvalid]
         if cgx.size > 0:
-            self.seen[cgy, cgx] = 1
-            self.log_odds[cgy, cgx] = self.log_odds_min
-            self._score_dirty = True
+            if self.lock_confirmed_walls:
+                unlocked = self.log_odds[cgy, cgx] < self.strong_occ_threshold
+                cgx = cgx[unlocked]
+                cgy = cgy[unlocked]
+            if cgx.size > 0:
+                self.seen[cgy, cgx] = 1
+                self.log_odds[cgy, cgx] = self.log_odds_min
+                self._score_dirty = True
 
     def integrate_points(
         self,
@@ -558,6 +567,30 @@ class VoxelGrid2DAccumulator:
                     uniq_free = uniq_free[
                         np.isin(uniq_free, uniq_occ, assume_unique=True, invert=True)
                     ]
+                if uniq_free.size > 0:
+                    cur_lo = lo_flat[uniq_free]
+                    # Never let ground hits erase locked confirmed walls (protects against
+                    # L2 rear body occlusion when turning around next to a wall).
+                    if self.lock_confirmed_walls:
+                        unlocked = cur_lo < self.strong_occ_threshold
+                        uniq_free = uniq_free[unlocked]
+                        cur_lo = cur_lo[unlocked]
+                    # Also never erode any existing obstacle (lo > 0) within close range
+                    # where downward-tilted L2 rays graze wall bases.
+                    if uniq_free.size > 0 and self.free_erode_min_range_sq > 0.0:
+                        ux = (
+                            (uniq_free % self.width).astype(np.float32) * self.resolution
+                            + self.origin_x
+                            + 0.5 * self.resolution
+                        )
+                        uy = (
+                            (uniq_free // self.width).astype(np.float32) * self.resolution
+                            + self.origin_y
+                            + 0.5 * self.resolution
+                        )
+                        cell_dsq = (ux - rx_map) ** 2 + (uy - ry_map) ** 2
+                        can_update = (cur_lo <= 0) | (cell_dsq >= self.free_erode_min_range_sq)
+                        uniq_free = uniq_free[can_update]
                 if uniq_free.size > 0:
                     prev_occ = lo_flat[uniq_free] >= self.occ_threshold
                     lo_flat[uniq_free] = np.maximum(
@@ -722,12 +755,14 @@ if _ROS_AVAILABLE:
             self.declare_parameter('log_odds_min', -60)
             self.declare_parameter('log_odds_max', 120)
             self.declare_parameter('occ_threshold', 70)
-            self.declare_parameter('strong_occ_threshold', 110)
+            self.declare_parameter('strong_occ_threshold', 105)
             self.declare_parameter('free_threshold', -20)
             self.declare_parameter('min_occ_neighbors', 2)
             self.declare_parameter('close_wall_gaps', True)
             self.declare_parameter('free_fill_iters', 2)
             self.declare_parameter('track_robot_z', False)
+            self.declare_parameter('lock_confirmed_walls', True)
+            self.declare_parameter('free_erode_min_range', 0.85)
 
             self.declare_parameter('enable_xy_alignment', True)
             self.declare_parameter('match_search_cells', 5)
@@ -791,6 +826,8 @@ if _ROS_AVAILABLE:
                 close_wall_gaps=bool(self.get_parameter('close_wall_gaps').value),
                 free_fill_iters=int(self.get_parameter('free_fill_iters').value),
                 track_robot_z=bool(self.get_parameter('track_robot_z').value),
+                lock_confirmed_walls=bool(self.get_parameter('lock_confirmed_walls').value),
+                free_erode_min_range=float(self.get_parameter('free_erode_min_range').value),
                 enable_xy_alignment=bool(self.get_parameter('enable_xy_alignment').value),
                 match_search_cells=int(self.get_parameter('match_search_cells').value),
                 match_prior_weight=float(self.get_parameter('match_prior_weight').value),
