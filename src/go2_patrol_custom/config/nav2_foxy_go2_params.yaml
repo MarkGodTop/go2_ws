@@ -1,11 +1,11 @@
 amcl:
   ros__parameters:
     use_sim_time: False
-    alpha1: 0.35
-    alpha2: 0.35
-    alpha3: 0.30
-    alpha4: 0.30
-    alpha5: 0.25
+    alpha1: 0.05
+    alpha2: 0.05
+    alpha3: 0.15
+    alpha4: 0.05
+    alpha5: 0.10
     base_frame_id: "base_link"
     odom_frame_id: "odom"
     global_frame_id: "map"
@@ -16,28 +16,28 @@ amcl:
     beam_skip_threshold: 0.3
     do_beamskip: false
     lambda_short: 0.1
-    laser_likelihood_max_dist: 2.0
-    laser_max_range: 12.0
+    laser_likelihood_max_dist: 2.5
+    laser_max_range: 14.0
     laser_min_range: 0.20
     laser_model_type: "likelihood_field"
-    max_beams: 90
-    max_particles: 2500
-    min_particles: 600
+    max_beams: 240
+    max_particles: 1500
+    min_particles: 500
     pf_err: 0.05
     pf_z: 0.99
     # Keep 0.0 on ROS 2 Foxy nav2_amcl to avoid SIGSEGV in uniformPoseGenerator (Nav2 #3311/#3315)
     recovery_alpha_fast: 0.0
     recovery_alpha_slow: 0.0
-    resample_interval: 1
+    resample_interval: 2
     save_pose_rate: 0.5
-    sigma_hit: 0.2
+    sigma_hit: 0.12
     tf_broadcast: true
     transform_tolerance: 0.5
-    update_min_a: 0.10
-    update_min_d: 0.10
-    z_hit: 0.6
+    update_min_a: 0.15
+    update_min_d: 0.18
+    z_hit: 0.80
     z_max: 0.05
-    z_rand: 0.3
+    z_rand: 0.10
     z_short: 0.05
     set_initial_pose: false
     initial_pose:
@@ -103,23 +103,23 @@ controller_server:
       plugin: "dwb_core::DWBLocalPlanner"
       debug_trajectory_details: False
       min_vel_x: 0.0
-      min_vel_y: -0.15
-      max_vel_x: 0.40
-      max_vel_y: 0.15
-      max_vel_theta: 0.80
+      min_vel_y: -0.20
+      max_vel_x: 0.70
+      max_vel_y: 0.20
+      max_vel_theta: 0.90
       min_speed_xy: 0.12
-      max_speed_xy: 0.40
+      max_speed_xy: 0.70
       min_speed_theta: 0.22
-      acc_lim_x: 1.0
-      acc_lim_y: 0.5
-      acc_lim_theta: 2.5
-      decel_lim_x: -1.5
-      decel_lim_y: -0.8
-      decel_lim_theta: -2.5
-      vx_samples: 18
+      acc_lim_x: 1.3
+      acc_lim_y: 0.6
+      acc_lim_theta: 2.8
+      decel_lim_x: -2.0
+      decel_lim_y: -1.0
+      decel_lim_theta: -2.8
+      vx_samples: 22
       vy_samples: 7
       vtheta_samples: 19
-      sim_time: 1.2
+      sim_time: 1.4
       linear_granularity: 0.05
       angular_granularity: 0.025
       transform_tolerance: 0.3
@@ -145,7 +145,7 @@ controller_server:
 local_costmap:
   local_costmap:
     ros__parameters:
-      update_frequency: 8.0
+      update_frequency: 10.0
       publish_frequency: 4.0
       global_frame: odom
       robot_base_frame: base_link
@@ -181,12 +181,12 @@ local_costmap:
           marking: True
           data_type: "LaserScan"
           observation_persistence: 0.0
-          obstacle_range: 4.5
-          raytrace_range: 5.5
+          obstacle_range: 5.5
+          raytrace_range: 6.5
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.5
-        inflation_radius: 0.55
+        inflation_radius: 0.60
       always_send_full_costmap: True
 
 global_costmap:
@@ -217,12 +217,12 @@ global_costmap:
           marking: True
           data_type: "LaserScan"
           observation_persistence: 0.0
-          obstacle_range: 4.5
-          raytrace_range: 5.5
+          obstacle_range: 5.5
+          raytrace_range: 6.5
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.5
-        inflation_radius: 0.55
+        inflation_radius: 0.60
       always_send_full_costmap: True
 
 map_server:
