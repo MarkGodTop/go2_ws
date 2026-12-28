@@ -2,20 +2,23 @@
 """3D pointcloud-to-2D occupancy grid mapper for Unitree Go2 EDU (4D LiDAR L2).
 
 Directly accumulates deskewed 3D LiDAR point clouds (/utlidar/cloud_deskewed in
-the odom frame) into a 2D hit-count grid, avoiding the sparse-wall and
-ray-erasure artifacts of projecting a hemispherical non-repetitive 4D LiDAR
-through 1D LaserScan + 2D slam_toolbox.
+the odom frame) into a probabilistic Log-Odds 2D occupancy grid with lightweight
+XY correlative scan-to-map alignment.
 
 Key features:
-1. Direct 3D ground points (z below obstacle band) mark drivable free space
-   quickly over a wide area without radial ray-gap stripes.
-2. Multi-frame per-cell hit counting filters transient dynamic objects and
-   long-range stray points without raytracing-erasing real walls.
-3. Pure-NumPy despeckling (isolated noise removal), 1-pixel opposite-neighbor
-   wall gap bridging, and free-space hole filling produce crisp, AMCL-ready
-   /map OccupancyGrid snapshots compatible with map_saver_cli and Web Monitor.
-4. Broadcasts static identity map -> odom TF so Nav2 click-to-map and Web
-   Monitor work seamlessly with zero TF extrapolation errors.
+1. Lightweight 2D XY correlative scan-to-map alignment dynamically corrects
+   longitudinal odometry scale/drift in Go2's /utlidar/robot_pose by updating
+   map -> odom TF, keeping walls razor-sharp instead of smearing toward the
+   robot as it approaches a wall.
+2. Probabilistic Log-Odds grid updates: 3D obstacle points reinforce occupied
+   cells while direct 3D ground hits clear transient/ghost obstacles, so
+   empty areas never stay permanently trapped as thick black blocks.
+3. Direct 3D ground hits + pure-NumPy despeckling & hole filling carve wide,
+   smooth white drivable space without radial ray-gap stripes or floating
+   white islands in the unknown exterior.
+4. Broadcasts dynamic map -> odom TF at 20 Hz and publishes TRANSIENT_LOCAL
+   /map OccupancyGrid snapshots compatible with Nav2, Web Monitor, and
+   map_saver_cli.
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ import numpy as np
 
 try:
     import rclpy
+    from rclpy.duration import Duration
     from rclpy.node import Node
     from rclpy.qos import (
         DurabilityPolicy,
@@ -40,7 +44,7 @@ try:
     from geometry_msgs.msg import PoseStamped, TransformStamped
     from nav_msgs.msg import OccupancyGrid
     from sensor_msgs.msg import PointCloud2, PointField
-    from tf2_ros import StaticTransformBroadcaster
+    from tf2_ros import TransformBroadcaster
 
     _ROS_AVAILABLE = True
 except ImportError:  # pragma: no cover - allow pure-Python unit tests off-robot
@@ -66,11 +70,25 @@ def _neighbor_sum_3x3(mask: np.ndarray) -> np.ndarray:
     return nb
 
 
+def _dilate_3x3_bool(mask: np.ndarray) -> np.ndarray:
+    """3x3 binary dilation using pure NumPy."""
+    h, w = mask.shape
+    if h < 3 or w < 3:
+        return mask.copy()
+    out = mask.copy()
+    out[1:-1, 1:-1] = (
+        mask[0:-2, 0:-2] | mask[0:-2, 1:-1] | mask[0:-2, 2:]
+        | mask[1:-1, 0:-2] | mask[1:-1, 1:-1] | mask[1:-1, 2:]
+        | mask[2:, 0:-2] | mask[2:, 1:-1] | mask[2:, 2:]
+    )
+    return out
+
+
 def _opposite_pair_bridge(mask: np.ndarray) -> np.ndarray:
     """Return True where a cell sits directly between two opposite occupied cells.
 
-    Bridges 1-pixel (5 cm) hairline pinholes in distant walls without dilating
-    wall edges outward or closing real doorways.
+    Bridges 1-pixel (5 cm) hairline pinholes in walls without dilating wall
+    edges outward or closing real doorways.
     """
     h, w = mask.shape
     out = np.zeros((h, w), dtype=bool)
@@ -85,7 +103,7 @@ def _opposite_pair_bridge(mask: np.ndarray) -> np.ndarray:
 
 
 class VoxelGrid2DAccumulator:
-    """Auto-expanding 2D hit-count accumulator backed by compact NumPy arrays."""
+    """Auto-expanding Log-Odds 2D grid with XY scan-to-map correlative alignment."""
 
     def __init__(
         self,
@@ -93,22 +111,35 @@ class VoxelGrid2DAccumulator:
         initial_size_m: float = 24.0,
         expand_step_m: float = 12.0,
         max_grid_cells: int = 4000,
-        obstacle_min_z: float = 0.25,
+        obstacle_min_z: float = 0.30,
         obstacle_max_z: float = 1.35,
         ground_min_z: float = -0.35,
-        ground_max_z: float = 0.18,
+        ground_max_z: float = 0.16,
         min_range: float = 0.30,
-        max_occ_range: float = 10.0,
-        max_free_range: float = 12.0,
+        max_occ_range: float = 8.0,
+        max_free_range: float = 10.0,
         robot_clear_radius: float = 0.55,
-        min_occ_hits: int = 3,
-        strong_occ_hits: int = 8,
-        min_free_hits: int = 1,
-        min_occ_neighbors: int = 1,
+        log_odds_occ: int = 25,
+        log_odds_free: int = 15,
+        log_odds_min: int = -60,
+        log_odds_max: int = 120,
+        occ_threshold: int = 70,
+        strong_occ_threshold: int = 110,
+        free_threshold: int = -20,
+        min_occ_neighbors: int = 2,
         close_wall_gaps: bool = True,
         free_fill_iters: int = 2,
         crop_padding_cells: int = 20,
         track_robot_z: bool = False,
+        enable_xy_alignment: bool = True,
+        match_search_cells: int = 5,
+        match_prior_weight: float = 0.08,
+        match_min_overlap: float = 0.25,
+        match_min_gain: float = 0.15,
+        match_max_step_cells: int = 4,
+        match_min_map_cells: int = 40,
+        match_min_scan_cells: int = 15,
+        match_max_scan_points: int = 500,
     ) -> None:
         self.resolution = float(resolution)
         self.inv_res = 1.0 / self.resolution
@@ -126,22 +157,61 @@ class VoxelGrid2DAccumulator:
         self.max_free_range_sq = float(max_free_range) ** 2
         self.robot_clear_radius = float(robot_clear_radius)
 
-        self.min_occ_hits = max(1, int(min_occ_hits))
-        self.strong_occ_hits = max(self.min_occ_hits, int(strong_occ_hits))
-        self.min_free_hits = max(1, int(min_free_hits))
+        self.log_odds_occ = max(1, int(log_odds_occ))
+        self.log_odds_free = max(1, int(log_odds_free))
+        self.log_odds_min = int(log_odds_min)
+        self.log_odds_max = int(log_odds_max)
+        self.occ_threshold = int(occ_threshold)
+        self.strong_occ_threshold = max(self.occ_threshold, int(strong_occ_threshold))
+        self.free_threshold = int(free_threshold)
+
         self.min_occ_neighbors = max(0, int(min_occ_neighbors))
         self.close_wall_gaps = bool(close_wall_gaps)
         self.free_fill_iters = max(0, int(free_fill_iters))
         self.crop_padding_cells = max(2, int(crop_padding_cells))
         self.track_robot_z = bool(track_robot_z)
 
+        # Correlative XY scan-to-map alignment parameters
+        self.enable_xy_alignment = bool(enable_xy_alignment)
+        self.match_search_cells = max(1, int(match_search_cells))
+        self.match_prior_weight = float(match_prior_weight)
+        self.match_min_overlap = float(match_min_overlap)
+        self.match_min_gain = float(match_min_gain)
+        self.match_max_step_cells = max(1, int(match_max_step_cells))
+        self.match_min_map_cells = max(10, int(match_min_map_cells))
+        self.match_min_scan_cells = max(5, int(match_min_scan_cells))
+        self.match_max_scan_points = max(64, int(match_max_scan_points))
+
+        # Precompute candidate (sx, sy) search offsets and quadratic prior distances
+        r = self.match_search_cells
+        sy_g, sx_g = np.mgrid[-r : r + 1, -r : r + 1]
+        self._shifts_x = sx_g.ravel().astype(np.int32)[:, None]  # (K, 1)
+        self._shifts_y = sy_g.ravel().astype(np.int32)[:, None]  # (K, 1)
+        self._shifts_sq = (
+            self._shifts_x[:, 0].astype(np.float32) ** 2
+            + self._shifts_y[:, 0].astype(np.float32) ** 2
+        )
+        self._zero_shift_idx = int(
+            np.nonzero((self._shifts_x[:, 0] == 0) & (self._shifts_y[:, 0] == 0))[0][0]
+        )
+
+        # Dynamic map -> odom XY correction (meters)
+        self.corr_x: float = 0.0
+        self.corr_y: float = 0.0
+        self.align_updates: int = 0
+
         self.initialized: bool = False
         self.origin_x: float = 0.0
         self.origin_y: float = 0.0
         self.width: int = 0
         self.height: int = 0
-        self.occ_hits: Optional[np.ndarray] = None
-        self.free_hits: Optional[np.ndarray] = None
+        self.log_odds: Optional[np.ndarray] = None
+        self.seen: Optional[np.ndarray] = None
+
+        self._score_field: Optional[np.ndarray] = None
+        self._score_dirty: bool = True
+        self._score_wall_count: int = 0
+        self._score_last_build_frame: int = -100
 
         self.z_ref: Optional[float] = None
         self.frame_count: int = 0
@@ -154,7 +224,7 @@ class VoxelGrid2DAccumulator:
         self._disk_dx = xx[disk].astype(np.int32)
         self._disk_dy = yy[disk].astype(np.int32)
 
-        core_cells = max(1, int(math.floor(0.22 * self.inv_res)))
+        core_cells = max(1, int(math.floor(0.24 * self.inv_res)))
         cyy, cxx = np.mgrid[-core_cells : core_cells + 1, -core_cells : core_cells + 1]
         cdisk = (cxx * cxx + cyy * cyy) <= (core_cells * core_cells)
         self._core_dx = cxx[cdisk].astype(np.int32)
@@ -166,8 +236,10 @@ class VoxelGrid2DAccumulator:
         self.origin_y = math.floor((center_y - half_m) * self.inv_res) * self.resolution
         self.width = self.initial_cells
         self.height = self.initial_cells
-        self.occ_hits = np.zeros((self.height, self.width), dtype=np.uint16)
-        self.free_hits = np.zeros((self.height, self.width), dtype=np.uint16)
+        self.log_odds = np.zeros((self.height, self.width), dtype=np.int16)
+        self.seen = np.zeros((self.height, self.width), dtype=np.uint8)
+        self._score_field = None
+        self._score_dirty = True
         self.initialized = True
 
     def _ensure_bounds(self, min_x: float, max_x: float, min_y: float, max_y: float) -> None:
@@ -204,7 +276,6 @@ class VoxelGrid2DAccumulator:
         new_w = self.width + pad_left + pad_right
         new_h = self.height + pad_bottom + pad_top
         if new_w > self.max_grid_cells or new_h > self.max_grid_cells:
-            # Cap expansion safely rather than exhausting Jetson RAM
             avail_w = max(0, self.max_grid_cells - self.width)
             avail_h = max(0, self.max_grid_cells - self.height)
             pad_left = min(pad_left, avail_w)
@@ -216,47 +287,166 @@ class VoxelGrid2DAccumulator:
             if pad_left == 0 and pad_right == 0 and pad_bottom == 0 and pad_top == 0:
                 return
 
-        new_occ = np.zeros((new_h, new_w), dtype=np.uint16)
-        new_free = np.zeros((new_h, new_w), dtype=np.uint16)
-        new_occ[pad_bottom : pad_bottom + self.height, pad_left : pad_left + self.width] = (
-            self.occ_hits
+        new_lo = np.zeros((new_h, new_w), dtype=np.int16)
+        new_seen = np.zeros((new_h, new_w), dtype=np.uint8)
+        new_lo[pad_bottom : pad_bottom + self.height, pad_left : pad_left + self.width] = (
+            self.log_odds
         )
-        new_free[pad_bottom : pad_bottom + self.height, pad_left : pad_left + self.width] = (
-            self.free_hits
+        new_seen[pad_bottom : pad_bottom + self.height, pad_left : pad_left + self.width] = (
+            self.seen
         )
-        self.occ_hits = new_occ
-        self.free_hits = new_free
+        self.log_odds = new_lo
+        self.seen = new_seen
         self.origin_x -= pad_left * self.resolution
         self.origin_y -= pad_bottom * self.resolution
         self.width = new_w
         self.height = new_h
+        self._score_field = None
+        self._score_dirty = True
 
-    def mark_robot_footprint(self, rx: float, ry: float) -> None:
-        """Mark a small disk around the robot as free space."""
+    def _rebuild_score_field(self) -> None:
+        """Build 3-level blurred wall likelihood field (4=exact, 2=1-cell, 1=2-cell)."""
+        if not self.initialized or self.log_odds is None:
+            self._score_field = None
+            self._score_wall_count = 0
+            self._score_dirty = False
+            return
+
+        occ = self.log_odds >= self.occ_threshold
+        if self.min_occ_neighbors > 0:
+            nb = _neighbor_sum_3x3(occ)
+            walls = (occ & (nb >= self.min_occ_neighbors)) | (
+                self.log_odds >= self.strong_occ_threshold
+            )
+        else:
+            walls = occ
+
+        self._score_wall_count = int(np.count_nonzero(walls))
+        if self._score_wall_count < self.match_min_map_cells:
+            self._score_field = None
+            self._score_dirty = False
+            self._score_last_build_frame = self.frame_count
+            return
+
+        d1 = _dilate_3x3_bool(walls)
+        d2 = _dilate_3x3_bool(d1)
+        field = np.zeros(walls.shape, dtype=np.uint8)
+        field[d2] = 1
+        field[d1] = 2
+        field[walls] = 4
+
+        self._score_field = field
+        self._score_dirty = False
+        self._score_last_build_frame = self.frame_count
+
+    def _align_xy(self, ox_odom: np.ndarray, oy_odom: np.ndarray) -> Tuple[float, float]:
+        """Estimate incremental XY map->odom correction by matching obstacle points to walls."""
+        if not self.enable_xy_alignment or not self.initialized:
+            return 0.0, 0.0
+
+        # Rebuild likelihood field periodically (every 3 frames or right after grid expansion)
+        if self._score_field is None or (
+            self._score_dirty and (self.frame_count - self._score_last_build_frame) >= 3
+        ):
+            self._rebuild_score_field()
+
+        if self._score_field is None or self._score_wall_count < self.match_min_map_cells:
+            return 0.0, 0.0
+
+        # Project incoming obstacle points using current correction
+        gx = np.floor((ox_odom + self.corr_x - self.origin_x) * self.inv_res).astype(np.int32)
+        gy = np.floor((oy_odom + self.corr_y - self.origin_y) * self.inv_res).astype(np.int32)
+        inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
+        if not np.any(inb):
+            return 0.0, 0.0
+
+        flat = gy[inb].astype(np.int64) * self.width + gx[inb].astype(np.int64)
+        uniq = np.unique(flat)
+        n_pts = int(uniq.size)
+        if n_pts < self.match_min_scan_cells:
+            return 0.0, 0.0
+
+        # Uniformly cap point count so matching stays < 1 ms on Jetson Orin Nano
+        if n_pts > self.match_max_scan_points:
+            step = max(1, n_pts // self.match_max_scan_points)
+            uniq = uniq[::step][: self.match_max_scan_points]
+            n_pts = int(uniq.size)
+
+        ux = (uniq % self.width).astype(np.int32)
+        uy = (uniq // self.width).astype(np.int32)
+
+        tx = ux[None, :] + self._shifts_x  # (K, N)
+        ty = uy[None, :] + self._shifts_y  # (K, N)
+        valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
+        tx_c = np.clip(tx, 0, self.width - 1)
+        ty_c = np.clip(ty, 0, self.height - 1)
+
+        vals = self._score_field[ty_c, tx_c]
+        raw_scores = np.sum(vals * valid, axis=1, dtype=np.int32).astype(np.float32)
+
+        penalized = raw_scores - (self.match_prior_weight * float(n_pts)) * self._shifts_sq
+        best_idx = int(np.argmax(penalized))
+        if best_idx == self._zero_shift_idx:
+            return 0.0, 0.0
+
+        best_raw = float(raw_scores[best_idx])
+        zero_pen = float(penalized[self._zero_shift_idx])
+        best_pen = float(penalized[best_idx])
+
+        # Require strong genuine wall overlap and strict improvement over zero shift
+        if best_raw < (self.match_min_overlap * 4.0 * float(n_pts)):
+            return 0.0, 0.0
+        if best_pen <= zero_pen + (self.match_min_gain * float(n_pts)):
+            return 0.0, 0.0
+
+        sx = int(self._shifts_x[best_idx, 0])
+        sy = int(self._shifts_y[best_idx, 0])
+        sx = max(-self.match_max_step_cells, min(self.match_max_step_cells, sx))
+        sy = max(-self.match_max_step_cells, min(self.match_max_step_cells, sy))
+
+        dx_m = float(sx) * self.resolution
+        dy_m = float(sy) * self.resolution
+        self.corr_x += dx_m
+        self.corr_y += dy_m
+        self.align_updates += 1
+        return dx_m, dy_m
+
+    def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
+        """Clear robot body core and gently mark immediate footprint as free."""
         r = self.robot_clear_radius
-        self._ensure_bounds(rx - r, rx + r, ry - r, ry + r)
-        cx = int(math.floor((rx - self.origin_x) * self.inv_res))
-        cy = int(math.floor((ry - self.origin_y) * self.inv_res))
+        self._ensure_bounds(rx_map - r, rx_map + r, ry_map - r, ry_map + r)
+        cx = int(math.floor((rx_map - self.origin_x) * self.inv_res))
+        cy = int(math.floor((ry_map - self.origin_y) * self.inv_res))
+
+        # Outer footprint disk: mark seen & decrement non-saturated cells
         gx = cx + self._disk_dx
         gy = cy + self._disk_dy
         valid = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
         gx = gx[valid]
         gy = gy[valid]
         if gx.size > 0:
-            vals = self.free_hits[gy, gx]
-            self.free_hits[gy, gx] = np.minimum(vals.astype(np.uint32) + 1, 60000).astype(
-                np.uint16
-            )
+            self.seen[gy, gx] = 1
+            cur = self.log_odds[gy, gx]
+            soft = cur < self.strong_occ_threshold
+            if np.any(soft):
+                sgx = gx[soft]
+                sgy = gy[soft]
+                self.log_odds[sgy, sgx] = np.maximum(
+                    self.log_odds[sgy, sgx].astype(np.int32) - self.log_odds_free,
+                    self.log_odds_min,
+                ).astype(np.int16)
             self.dirty = True
 
-        # Clear any transient obstacle hits directly under the robot's physical body core
+        # Inner physical body core: cannot contain an obstacle when robot stands here
         cgx = cx + self._core_dx
         cgy = cy + self._core_dy
         cvalid = (cgx >= 0) & (cgx < self.width) & (cgy >= 0) & (cgy < self.height)
         cgx = cgx[cvalid]
         cgy = cgy[cvalid]
         if cgx.size > 0:
-            self.occ_hits[cgy, cgx] = 0
+            self.seen[cgy, cgx] = 1
+            self.log_odds[cgy, cgx] = self.log_odds_min
+            self._score_dirty = True
 
     def integrate_points(
         self,
@@ -266,8 +456,9 @@ class VoxelGrid2DAccumulator:
         robot_x: float,
         robot_y: float,
         robot_z: float = 0.0,
+        allow_alignment: bool = True,
     ) -> Tuple[int, int]:
-        """Integrate one deskewed 3D pointcloud frame (in odom coordinates).
+        """Align and integrate one deskewed 3D pointcloud frame (in odom coordinates).
 
         Returns (unique_occ_cells_updated, unique_free_cells_updated).
         """
@@ -309,40 +500,58 @@ class VoxelGrid2DAccumulator:
             & (dist_sq <= self.max_free_range_sq)
         )
 
+        # 1. Run XY scan-to-map alignment BEFORE fusing this frame into the grid
+        if allow_alignment and np.any(occ_mask):
+            self._align_xy(x[occ_mask], y[occ_mask])
+
+        rx_map = robot_x + self.corr_x
+        ry_map = robot_y + self.corr_y
+
         any_mask = occ_mask | free_mask
         if not np.any(any_mask):
-            self.mark_robot_footprint(robot_x, robot_y)
+            self.mark_robot_footprint(rx_map, ry_map)
             return 0, 0
 
-        used_x = x[any_mask]
-        used_y = y[any_mask]
+        used_x = x[any_mask] + self.corr_x
+        used_y = y[any_mask] + self.corr_y
         self._ensure_bounds(
-            min(float(used_x.min()), robot_x - self.robot_clear_radius),
-            max(float(used_x.max()), robot_x + self.robot_clear_radius),
-            min(float(used_y.min()), robot_y - self.robot_clear_radius),
-            max(float(used_y.max()), robot_y + self.robot_clear_radius),
+            min(float(used_x.min()), rx_map - self.robot_clear_radius),
+            max(float(used_x.max()), rx_map + self.robot_clear_radius),
+            min(float(used_y.min()), ry_map - self.robot_clear_radius),
+            max(float(used_y.max()), ry_map + self.robot_clear_radius),
         )
 
         occ_count = 0
         free_count = 0
         uniq_occ = np.empty(0, dtype=np.int64)
 
+        lo_flat = self.log_odds.ravel()
+        seen_flat = self.seen.ravel()
+
+        # 2. Integrate obstacle evidence (+L_occ per unique cell hit this frame)
         if np.any(occ_mask):
-            gx = np.floor((x[occ_mask] - self.origin_x) * self.inv_res).astype(np.int64)
-            gy = np.floor((y[occ_mask] - self.origin_y) * self.inv_res).astype(np.int64)
+            ox_map = x[occ_mask] + self.corr_x
+            oy_map = y[occ_mask] + self.corr_y
+            gx = np.floor((ox_map - self.origin_x) * self.inv_res).astype(np.int64)
+            gy = np.floor((oy_map - self.origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
             if np.any(inb):
                 flat = gy[inb] * self.width + gx[inb]
                 uniq_occ = np.unique(flat)
-                occ_flat = self.occ_hits.ravel()
-                occ_flat[uniq_occ] = np.minimum(
-                    occ_flat[uniq_occ].astype(np.uint32) + 1, 60000
-                ).astype(np.uint16)
+                lo_flat[uniq_occ] = np.minimum(
+                    lo_flat[uniq_occ].astype(np.int32) + self.log_odds_occ,
+                    self.log_odds_max,
+                ).astype(np.int16)
+                seen_flat[uniq_occ] = 1
                 occ_count = int(uniq_occ.size)
+                self._score_dirty = True
 
+        # 3. Integrate direct 3D ground evidence (-L_free, clears ghost/smeared cells)
         if np.any(free_mask):
-            gx = np.floor((x[free_mask] - self.origin_x) * self.inv_res).astype(np.int64)
-            gy = np.floor((y[free_mask] - self.origin_y) * self.inv_res).astype(np.int64)
+            fx_map = x[free_mask] + self.corr_x
+            fy_map = y[free_mask] + self.corr_y
+            gx = np.floor((fx_map - self.origin_x) * self.inv_res).astype(np.int64)
+            gy = np.floor((fy_map - self.origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
             if np.any(inb):
                 flat = gy[inb] * self.width + gx[inb]
@@ -352,13 +561,17 @@ class VoxelGrid2DAccumulator:
                         np.isin(uniq_free, uniq_occ, assume_unique=True, invert=True)
                     ]
                 if uniq_free.size > 0:
-                    free_flat = self.free_hits.ravel()
-                    free_flat[uniq_free] = np.minimum(
-                        free_flat[uniq_free].astype(np.uint32) + 1, 60000
-                    ).astype(np.uint16)
+                    prev_occ = lo_flat[uniq_free] >= self.occ_threshold
+                    lo_flat[uniq_free] = np.maximum(
+                        lo_flat[uniq_free].astype(np.int32) - self.log_odds_free,
+                        self.log_odds_min,
+                    ).astype(np.int16)
+                    seen_flat[uniq_free] = 1
+                    if np.any(prev_occ & (lo_flat[uniq_free] < self.occ_threshold)):
+                        self._score_dirty = True
                     free_count = int(uniq_free.size)
 
-        self.mark_robot_footprint(robot_x, robot_y)
+        self.mark_robot_footprint(rx_map, ry_map)
         self.frame_count += 1
         self.dirty = True
         return occ_count, free_count
@@ -368,16 +581,15 @@ class VoxelGrid2DAccumulator:
 
         Returns (grid_2d_int8, cropped_origin_x, cropped_origin_y), or None if empty.
         """
-        if not self.initialized or self.occ_hits is None or self.free_hits is None:
+        if not self.initialized or self.log_odds is None or self.seen is None:
             return None
 
-        occ_raw = self.occ_hits >= self.min_occ_hits
-        free_raw = self.free_hits >= self.min_free_hits
-        active = occ_raw | free_raw
+        active = (self.seen > 0) & (
+            (self.log_odds >= self.occ_threshold) | (self.log_odds <= self.free_threshold)
+        )
         if not np.any(active):
             return None
 
-        # Crop to active bounding box + padding so morphology & ROS messages stay fast
         ys, xs = np.nonzero(active)
         pad = self.crop_padding_cells
         y0 = max(0, int(ys.min()) - pad)
@@ -385,13 +597,13 @@ class VoxelGrid2DAccumulator:
         x0 = max(0, int(xs.min()) - pad)
         x1 = min(self.width, int(xs.max()) + pad + 1)
 
-        occ_sub = self.occ_hits[y0:y1, x0:x1]
-        free_sub = self.free_hits[y0:y1, x0:x1]
+        lo_sub = self.log_odds[y0:y1, x0:x1]
+        seen_sub = self.seen[y0:y1, x0:x1] > 0
 
-        occ = occ_sub >= self.min_occ_hits
-        occ_strong = occ_sub >= self.strong_occ_hits
+        occ = lo_sub >= self.occ_threshold
+        occ_strong = lo_sub >= self.strong_occ_threshold
 
-        # 1. Isolated speckle removal (keep walls with neighbor support or strong hit count)
+        # 1. Remove isolated/pepper obstacle speckles while keeping walls and strong poles
         if self.min_occ_neighbors > 0:
             nb = _neighbor_sum_3x3(occ)
             occ_clean = (occ & (nb >= self.min_occ_neighbors)) | occ_strong
@@ -402,8 +614,12 @@ class VoxelGrid2DAccumulator:
         if self.close_wall_gaps:
             occ_clean = occ_clean | _opposite_pair_bridge(occ_clean)
 
-        # 3. Free space + gentle unknown hole filling (never overwrites occupied walls)
-        free_clean = (free_sub >= self.min_free_hits) & (~occ_clean)
+        # 3. Clean free space: require >= 2 free neighbors to remove floating white islands
+        free_raw = seen_sub & (lo_sub <= self.free_threshold) & (~occ_clean)
+        nb_free_raw = _neighbor_sum_3x3(free_raw)
+        free_clean = free_raw & (nb_free_raw >= 2)
+
+        # 4. Gentle unknown hole filling inside connected free floor (never overwrites walls)
         for _ in range(self.free_fill_iters):
             unknown = (~free_clean) & (~occ_clean)
             nb_free = _neighbor_sum_3x3(free_clean)
@@ -425,17 +641,20 @@ class VoxelGrid2DAccumulator:
 # PointCloud2 fast NumPy parser
 # ---------------------------------------------------------------------------
 
-def extract_xyz_from_pointcloud2(msg: 'PointCloud2') -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+def extract_xyz_from_pointcloud2(
+    msg: 'PointCloud2',
+) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
     """Zero-copy extract FLOAT32 (x, y, z) arrays from a ROS 2 PointCloud2."""
     point_step = int(msg.point_step)
     if point_step < 12:
         return None
 
+    float32_code = PointField.FLOAT32 if _ROS_AVAILABLE else 7
     offsets: Dict[str, int] = {}
     for field in msg.fields:
         if (
             field.name in ('x', 'y', 'z')
-            and field.datatype == PointField.FLOAT32
+            and int(field.datatype) == float32_code
             and (int(field.offset) + 4) <= point_step
         ):
             offsets[field.name] = int(field.offset)
@@ -471,7 +690,7 @@ def extract_xyz_from_pointcloud2(msg: 'PointCloud2') -> Optional[Tuple[np.ndarra
 if _ROS_AVAILABLE:
 
     class VoxelGridMapperNode(Node):
-        """ROS 2 node accumulating /utlidar/cloud_deskewed into /map."""
+        """ROS 2 node accumulating /utlidar/cloud_deskewed into /map with XY alignment."""
 
         def __init__(self) -> None:
             super().__init__('voxel_grid_mapper')
@@ -481,46 +700,74 @@ if _ROS_AVAILABLE:
             self.declare_parameter('map_topic', '/map')
             self.declare_parameter('map_frame', 'map')
             self.declare_parameter('odom_frame', 'odom')
-            self.declare_parameter('publish_static_map_odom_tf', True)
+            self.declare_parameter('publish_map_odom_tf', True)
+            self.declare_parameter('tf_publish_rate_hz', 20.0)
+            self.declare_parameter('tf_future_offset_sec', 0.10)
 
             self.declare_parameter('resolution', 0.05)
             self.declare_parameter('initial_size_m', 24.0)
             self.declare_parameter('expand_step_m', 12.0)
             self.declare_parameter('max_grid_cells', 4000)
 
-            self.declare_parameter('obstacle_min_z', 0.25)
+            self.declare_parameter('obstacle_min_z', 0.30)
             self.declare_parameter('obstacle_max_z', 1.35)
             self.declare_parameter('ground_min_z', -0.35)
-            self.declare_parameter('ground_max_z', 0.18)
+            self.declare_parameter('ground_max_z', 0.16)
 
             self.declare_parameter('min_range', 0.30)
-            self.declare_parameter('max_occ_range', 10.0)
-            self.declare_parameter('max_free_range', 12.0)
+            self.declare_parameter('max_occ_range', 8.0)
+            self.declare_parameter('max_free_range', 10.0)
             self.declare_parameter('robot_clear_radius', 0.55)
 
-            self.declare_parameter('min_occ_hits', 3)
-            self.declare_parameter('strong_occ_hits', 8)
-            self.declare_parameter('min_free_hits', 1)
-            self.declare_parameter('min_occ_neighbors', 1)
+            self.declare_parameter('log_odds_occ', 25)
+            self.declare_parameter('log_odds_free', 15)
+            self.declare_parameter('log_odds_min', -60)
+            self.declare_parameter('log_odds_max', 120)
+            self.declare_parameter('occ_threshold', 70)
+            self.declare_parameter('strong_occ_threshold', 110)
+            self.declare_parameter('free_threshold', -20)
+            self.declare_parameter('min_occ_neighbors', 2)
             self.declare_parameter('close_wall_gaps', True)
             self.declare_parameter('free_fill_iters', 2)
             self.declare_parameter('track_robot_z', False)
+
+            self.declare_parameter('enable_xy_alignment', True)
+            self.declare_parameter('match_search_cells', 5)
+            self.declare_parameter('match_prior_weight', 0.08)
+            self.declare_parameter('match_min_overlap', 0.25)
+            self.declare_parameter('match_min_gain', 0.15)
+            self.declare_parameter('match_max_step_cells', 4)
 
             self.declare_parameter('publish_rate_hz', 1.0)
             self.declare_parameter('stationary_max_frames', 12)
             self.declare_parameter('stationary_move_thresh_m', 0.05)
             self.declare_parameter('stationary_yaw_thresh_rad', 0.05)
 
-            cloud_topic = str(self.get_parameter('cloud_topic').value).strip() or '/utlidar/cloud_deskewed'
-            pose_topic = str(self.get_parameter('pose_topic').value).strip() or '/utlidar/robot_pose'
+            cloud_topic = (
+                str(self.get_parameter('cloud_topic').value).strip()
+                or '/utlidar/cloud_deskewed'
+            )
+            pose_topic = (
+                str(self.get_parameter('pose_topic').value).strip()
+                or '/utlidar/robot_pose'
+            )
             map_topic = str(self.get_parameter('map_topic').value).strip() or '/map'
             self.map_frame = str(self.get_parameter('map_frame').value).strip() or 'map'
             self.odom_frame = str(self.get_parameter('odom_frame').value).strip() or 'odom'
-            publish_tf = bool(self.get_parameter('publish_static_map_odom_tf').value)
+            self.publish_tf = bool(self.get_parameter('publish_map_odom_tf').value)
+            self.tf_future_offset = max(
+                0.0, float(self.get_parameter('tf_future_offset_sec').value)
+            )
 
-            self.stationary_max_frames = max(1, int(self.get_parameter('stationary_max_frames').value))
-            self.stationary_move_thresh = float(self.get_parameter('stationary_move_thresh_m').value)
-            self.stationary_yaw_thresh = float(self.get_parameter('stationary_yaw_thresh_rad').value)
+            self.stationary_max_frames = max(
+                1, int(self.get_parameter('stationary_max_frames').value)
+            )
+            self.stationary_move_thresh = float(
+                self.get_parameter('stationary_move_thresh_m').value
+            )
+            self.stationary_yaw_thresh = float(
+                self.get_parameter('stationary_yaw_thresh_rad').value
+            )
 
             self.acc = VoxelGrid2DAccumulator(
                 resolution=float(self.get_parameter('resolution').value),
@@ -535,13 +782,23 @@ if _ROS_AVAILABLE:
                 max_occ_range=float(self.get_parameter('max_occ_range').value),
                 max_free_range=float(self.get_parameter('max_free_range').value),
                 robot_clear_radius=float(self.get_parameter('robot_clear_radius').value),
-                min_occ_hits=int(self.get_parameter('min_occ_hits').value),
-                strong_occ_hits=int(self.get_parameter('strong_occ_hits').value),
-                min_free_hits=int(self.get_parameter('min_free_hits').value),
+                log_odds_occ=int(self.get_parameter('log_odds_occ').value),
+                log_odds_free=int(self.get_parameter('log_odds_free').value),
+                log_odds_min=int(self.get_parameter('log_odds_min').value),
+                log_odds_max=int(self.get_parameter('log_odds_max').value),
+                occ_threshold=int(self.get_parameter('occ_threshold').value),
+                strong_occ_threshold=int(self.get_parameter('strong_occ_threshold').value),
+                free_threshold=int(self.get_parameter('free_threshold').value),
                 min_occ_neighbors=int(self.get_parameter('min_occ_neighbors').value),
                 close_wall_gaps=bool(self.get_parameter('close_wall_gaps').value),
                 free_fill_iters=int(self.get_parameter('free_fill_iters').value),
                 track_robot_z=bool(self.get_parameter('track_robot_z').value),
+                enable_xy_alignment=bool(self.get_parameter('enable_xy_alignment').value),
+                match_search_cells=int(self.get_parameter('match_search_cells').value),
+                match_prior_weight=float(self.get_parameter('match_prior_weight').value),
+                match_min_overlap=float(self.get_parameter('match_min_overlap').value),
+                match_min_gain=float(self.get_parameter('match_min_gain').value),
+                match_max_step_cells=int(self.get_parameter('match_max_step_cells').value),
             )
 
             self._lock = threading.Lock()
@@ -558,16 +815,13 @@ if _ROS_AVAILABLE:
             self._pose_warn_mono: float = 0.0
             self._last_log_mono: float = 0.0
 
-            # Static identity map -> odom TF (Go2 LIO already stabilizes odom)
-            self._static_tf_broadcaster = None
-            if publish_tf and self.map_frame != self.odom_frame:
-                self._static_tf_broadcaster = StaticTransformBroadcaster(self)
-                tf_msg = TransformStamped()
-                tf_msg.header.stamp = self.get_clock().now().to_msg()
-                tf_msg.header.frame_id = self.map_frame
-                tf_msg.child_frame_id = self.odom_frame
-                tf_msg.transform.rotation.w = 1.0
-                self._static_tf_broadcaster.sendTransform(tf_msg)
+            # Dynamic map -> odom TF broadcaster
+            self._tf_broadcaster = None
+            if self.publish_tf and self.map_frame != self.odom_frame:
+                self._tf_broadcaster = TransformBroadcaster(self)
+                self._broadcast_map_odom_tf(0.0, 0.0)
+                tf_hz = max(5.0, float(self.get_parameter('tf_publish_rate_hz').value))
+                self.tf_timer = self.create_timer(1.0 / tf_hz, self._on_tf_timer)
 
             map_qos = QoSProfile(
                 reliability=ReliabilityPolicy.RELIABLE,
@@ -596,7 +850,7 @@ if _ROS_AVAILABLE:
             self.get_logger().info(
                 'voxel_grid_mapper ready: cloud=%s pose=%s -> %s '
                 '(res=%.2fm, occ_z=[%.2f,%.2f], ground_z=[%.2f,%.2f], '
-                'occ_range=%.1fm, free_range=%.1fm, min_hits=%d)'
+                'occ_range=%.1fm, free_range=%.1fm, xy_align=%s)'
                 % (
                     cloud_topic,
                     pose_topic,
@@ -608,9 +862,33 @@ if _ROS_AVAILABLE:
                     self.acc.ground_max_z,
                     math.sqrt(self.acc.max_occ_range_sq),
                     math.sqrt(self.acc.max_free_range_sq),
-                    self.acc.min_occ_hits,
+                    self.acc.enable_xy_alignment,
                 )
             )
+
+        def _broadcast_map_odom_tf(self, cx: float, cy: float) -> None:
+            if self._tf_broadcaster is None:
+                return
+            now = self.get_clock().now()
+            if self.tf_future_offset > 0.0:
+                stamp = (now + Duration(seconds=self.tf_future_offset)).to_msg()
+            else:
+                stamp = now.to_msg()
+            tf_msg = TransformStamped()
+            tf_msg.header.stamp = stamp
+            tf_msg.header.frame_id = self.map_frame
+            tf_msg.child_frame_id = self.odom_frame
+            tf_msg.transform.translation.x = float(cx)
+            tf_msg.transform.translation.y = float(cy)
+            tf_msg.transform.translation.z = 0.0
+            tf_msg.transform.rotation.w = 1.0
+            self._tf_broadcaster.sendTransform(tf_msg)
+
+        def _on_tf_timer(self) -> None:
+            with self._lock:
+                cx = self.acc.corr_x
+                cy = self.acc.corr_y
+            self._broadcast_map_odom_tf(cx, cy)
 
         def _on_pose(self, msg: PoseStamped) -> None:
             p = msg.pose.position
@@ -644,8 +922,17 @@ if _ROS_AVAILABLE:
 
                 rx, ry, rz, ryaw = self._rx, self._ry, self._rz, self._ryaw
                 moved = math.hypot(rx - self._anchor_x, ry - self._anchor_y)
-                dyaw = abs(math.atan2(math.sin(ryaw - self._anchor_yaw), math.cos(ryaw - self._anchor_yaw)))
-                if moved >= self.stationary_move_thresh or dyaw >= self.stationary_yaw_thresh:
+                dyaw = abs(
+                    math.atan2(
+                        math.sin(ryaw - self._anchor_yaw),
+                        math.cos(ryaw - self._anchor_yaw),
+                    )
+                )
+                is_moving = (
+                    moved >= self.stationary_move_thresh
+                    or dyaw >= self.stationary_yaw_thresh
+                )
+                if is_moving:
                     self._anchor_x = rx
                     self._anchor_y = ry
                     self._anchor_yaw = ryaw
@@ -661,7 +948,14 @@ if _ROS_AVAILABLE:
             x, y, z = xyz
 
             with self._lock:
-                self.acc.integrate_points(x, y, z, rx, ry, rz)
+                prev_cx, prev_cy = self.acc.corr_x, self.acc.corr_y
+                self.acc.integrate_points(
+                    x, y, z, rx, ry, rz, allow_alignment=True
+                )
+                new_cx, new_cy = self.acc.corr_x, self.acc.corr_y
+
+            if new_cx != prev_cx or new_cy != prev_cy:
+                self._broadcast_map_odom_tf(new_cx, new_cy)
 
         def _on_publish_timer(self) -> None:
             t0 = time.monotonic()
@@ -671,6 +965,8 @@ if _ROS_AVAILABLE:
                 built = self.acc.build_occupancy_grid()
                 self.acc.dirty = False
                 frames = self.acc.frame_count
+                cx, cy = self.acc.corr_x, self.acc.corr_y
+                align_n = self.acc.align_updates
 
             if built is None:
                 return
@@ -707,8 +1003,9 @@ if _ROS_AVAILABLE:
                 free_m2 = float(np.count_nonzero(grid == 0)) * (self.acc.resolution ** 2)
                 occ_cells = int(np.count_nonzero(grid == 100))
                 self.get_logger().info(
-                    'Published /map %dx%d (free=%.1f m^2, occ=%d cells, frames=%d, build=%.1f ms)'
-                    % (width, height, free_m2, occ_cells, frames, elapsed_ms)
+                    'Published /map %dx%d (free=%.1f m^2, occ=%d cells, frames=%d, '
+                    'odom_corr=(%.2f,%.2f) [%d], build=%.1f ms)'
+                    % (width, height, free_m2, occ_cells, frames, cx, cy, align_n, elapsed_ms)
                 )
 
 
