@@ -134,15 +134,16 @@ class VoxelGrid2DAccumulator:
         lock_confirmed_walls: bool = True,
         free_erode_min_range: float = 0.85,
         enable_xy_alignment: bool = True,
-        enable_yaw_alignment: bool = True,
-        match_search_cells: int = 5,
+        enable_yaw_alignment: bool = False,
+        max_yaw_corr_deg: float = 2.0,
+        match_search_cells: int = 8,
         match_yaw_deg: float = 0.8,
         match_yaw_step_deg: float = 0.4,
-        match_prior_weight: float = 0.08,
+        match_prior_weight: float = 0.018,
         match_yaw_prior_weight: float = 0.25,
         match_min_overlap: float = 0.25,
         match_min_gain: float = 0.15,
-        match_max_step_cells: int = 4,
+        match_max_step_cells: int = 2,
         match_min_map_cells: int = 40,
         match_min_scan_cells: int = 15,
         match_min_yaw_scan_cells: int = 60,
@@ -183,6 +184,7 @@ class VoxelGrid2DAccumulator:
         # Correlative XY + micro-yaw scan-to-map alignment parameters
         self.enable_xy_alignment = bool(enable_xy_alignment)
         self.enable_yaw_alignment = bool(enable_yaw_alignment)
+        self.max_yaw_corr_rad = math.radians(max(0.0, float(max_yaw_corr_deg)))
         self.match_search_cells = max(1, int(match_search_cells))
         self.match_prior_weight = float(match_prior_weight)
         self.match_yaw_prior_weight = float(match_yaw_prior_weight)
@@ -496,6 +498,13 @@ class VoxelGrid2DAccumulator:
             math.sin(self.corr_theta + best_dyaw),
             math.cos(self.corr_theta + best_dyaw),
         )
+        new_theta = max(-self.max_yaw_corr_rad, min(self.max_yaw_corr_rad, new_theta))
+        applied_dyaw = math.atan2(
+            math.sin(new_theta - self.corr_theta),
+            math.cos(new_theta - self.corr_theta),
+        )
+        if sx == 0 and sy == 0 and abs(applied_dyaw) < 1e-7:
+            return 0.0, 0.0, 0.0
         new_rxm = rx_m + dx_m
         new_rym = ry_m + dy_m
         cn = math.cos(new_theta)
@@ -504,7 +513,7 @@ class VoxelGrid2DAccumulator:
         self.corr_y = new_rym - (rx_odom * sn + ry_odom * cn)
         self.corr_theta = new_theta
         self.align_updates += 1
-        return dx_m, dy_m, best_dyaw
+        return dx_m, dy_m, applied_dyaw
 
     def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
         """Mark unseen cells under the robot footprint as free without erasing nearby walls."""
@@ -852,15 +861,16 @@ if _ROS_AVAILABLE:
             self.declare_parameter('free_erode_min_range', 0.85)
 
             self.declare_parameter('enable_xy_alignment', True)
-            self.declare_parameter('enable_yaw_alignment', True)
-            self.declare_parameter('match_search_cells', 5)
+            self.declare_parameter('enable_yaw_alignment', False)
+            self.declare_parameter('max_yaw_corr_deg', 2.0)
+            self.declare_parameter('match_search_cells', 8)
             self.declare_parameter('match_yaw_deg', 0.8)
             self.declare_parameter('match_yaw_step_deg', 0.4)
-            self.declare_parameter('match_prior_weight', 0.08)
+            self.declare_parameter('match_prior_weight', 0.018)
             self.declare_parameter('match_yaw_prior_weight', 0.25)
             self.declare_parameter('match_min_overlap', 0.25)
             self.declare_parameter('match_min_gain', 0.15)
-            self.declare_parameter('match_max_step_cells', 4)
+            self.declare_parameter('match_max_step_cells', 2)
 
             self.declare_parameter('publish_rate_hz', 1.0)
             self.declare_parameter('stationary_max_frames', 12)
@@ -921,6 +931,7 @@ if _ROS_AVAILABLE:
                 free_erode_min_range=float(self.get_parameter('free_erode_min_range').value),
                 enable_xy_alignment=bool(self.get_parameter('enable_xy_alignment').value),
                 enable_yaw_alignment=bool(self.get_parameter('enable_yaw_alignment').value),
+                max_yaw_corr_deg=float(self.get_parameter('max_yaw_corr_deg').value),
                 match_search_cells=int(self.get_parameter('match_search_cells').value),
                 match_yaw_deg=float(self.get_parameter('match_yaw_deg').value),
                 match_yaw_step_deg=float(self.get_parameter('match_yaw_step_deg').value),

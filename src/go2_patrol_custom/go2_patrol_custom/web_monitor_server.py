@@ -690,6 +690,7 @@ class WebMonitorNode(Node):
         self._safety_status: str = 'UNKNOWN'
         self._rtk_status: Dict[str, Any] = {'mode': 'DISABLED'}
         self._loc_status: Dict[str, Any] = {}
+        self._loc_status_mono: float = 0.0
         self._lowstate_throttle_mono: float = 0.0
         self._sportstate_throttle_mono: float = 0.0
         self._lowstate_raw: Optional[Dict[str, Any]] = None
@@ -932,6 +933,7 @@ class WebMonitorNode(Node):
             if isinstance(payload, dict):
                 with self._lock:
                     self._loc_status = payload
+                    self._loc_status_mono = time.monotonic()
         except Exception:
             pass
 
@@ -1106,10 +1108,20 @@ class WebMonitorNode(Node):
             )
             sportstate_stamp = self._sportstate_stamp
 
+            pose_copy = dict(self._pose)
+            loc_fresh = (
+                not slam_online
+                and self._loc_status_mono > 0.0
+                and (now_mono - self._loc_status_mono) <= 3.0
+            )
+            if not loc_fresh:
+                pose_copy['loc_score'] = None
+                pose_copy['loc_health'] = ''
+
             telemetry_payload: Dict[str, Any] = {
                 'server_time': round(time.time(), 3),
                 'map_meta': map_meta,
-                'pose': dict(self._pose),
+                'pose': pose_copy,
                 'scan_hz': scan_hz,
                 'scan': scan_pts,
                 'trail': list(self._trail),

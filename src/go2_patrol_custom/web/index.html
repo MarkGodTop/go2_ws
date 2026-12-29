@@ -1419,7 +1419,7 @@
           const btnGoto = document.createElement('button');
           btnGoto.className = 'btn success';
           btnGoto.textContent = '前往 (Goto)';
-          btnGoto.disabled = !executorOnline;
+          btnGoto.disabled = !assetsOnline || !executorOnline;
           btnGoto.addEventListener('click', async function () {
             const res = await apiPost('/api/nav/goto', {
               waypoint_name: wp.name,
@@ -1875,8 +1875,9 @@
         const pose = telemetry.pose || {};
         if (pose.valid) {
           if (pose.frame === 'map') {
-            const locHealth = String(pose.loc_health || '').toUpperCase();
-            const locScore = pose.loc_score;
+            const showLocMetric = !slamOnline && assetsOnline;
+            const locHealth = showLocMetric ? String(pose.loc_health || '').toUpperCase() : '';
+            const locScore = showLocMetric ? pose.loc_score : null;
             if (locHealth === 'LOST') {
               badgeFrame.textContent = 'TF: map · 失锁!';
               badgeFrame.className = 'badge err';
@@ -1982,11 +1983,14 @@
         sectionKeepout.classList.toggle('dimmed', !assetsOnline);
         btnSaveCurrentPose.disabled = !assetsOnline || !pose.valid;
         btnClearKeepout.disabled = !assetsOnline;
+        inputDwell.disabled = !assetsOnline;
+        chkPatrolLoop.disabled = !assetsOnline;
         const wpListArr = Array.isArray(telemetry.waypoints) ? telemetry.waypoints : [];
-        btnStartPatrol.style.display = patrolActive ? 'none' : 'inline-flex';
-        btnStopPatrol.style.display = patrolActive ? 'inline-flex' : 'none';
+        const showPatrolStop = assetsOnline && patrolActive;
+        btnStartPatrol.style.display = showPatrolStop ? 'none' : 'inline-flex';
+        btnStopPatrol.style.display = showPatrolStop ? 'inline-flex' : 'none';
         btnStartPatrol.disabled = !assetsOnline || !executorOnline || wpListArr.length === 0;
-        btnStopPatrol.disabled = !executorOnline;
+        btnStopPatrol.disabled = !assetsOnline || !executorOnline;
 
         renderWaypointList(
           wpListArr,
