@@ -80,7 +80,7 @@ def generate_launch_description():
         DeclareLaunchArgument('initial_pose_x', default_value='0.0'),
         DeclareLaunchArgument('initial_pose_y', default_value='0.0'),
         DeclareLaunchArgument('initial_pose_yaw', default_value='0.0'),
-        DeclareLaunchArgument('default_task_timeout_sec', default_value='60.0'),
+        DeclareLaunchArgument('default_task_timeout_sec', default_value='90.0'),
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('autostart', default_value='true'),
         DeclareLaunchArgument('scan_topic', default_value='/scan'),

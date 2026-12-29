@@ -40,12 +40,13 @@ class NavTaskExecutor(Node):
 
         self.declare_parameter('action_name', 'navigate_to_pose')
         self.declare_parameter('frame_id', 'map')
-        self.declare_parameter('default_timeout_sec', 60.0)
+        self.declare_parameter('default_timeout_sec', 90.0)
         self.declare_parameter('accept_timeout_sec', 10.0)
         self.declare_parameter('status_rate_hz', 2.0)
         self.declare_parameter('keepout_safety_margin_m', 0.32)
         self.declare_parameter('pause_on_localization_lost', True)
         self.declare_parameter('loc_status_topic', '/localization/status')
+        self.declare_parameter('patrol_max_consecutive_failures', 2)
 
         self.action_name = str(self.get_parameter('action_name').value)
         self.frame_id = str(self.get_parameter('frame_id').value).strip() or 'map'
@@ -62,6 +63,9 @@ class NavTaskExecutor(Node):
         loc_status_topic = (
             str(self.get_parameter('loc_status_topic').value).strip()
             or '/localization/status'
+        )
+        self.patrol_max_consecutive_failures = max(
+            1, int(self.get_parameter('patrol_max_consecutive_failures').value)
         )
 
         latched_qos = QoSProfile(
@@ -122,6 +126,7 @@ class NavTaskExecutor(Node):
         self.patrol_timeout_sec: float = self.default_timeout_sec
         self.patrol_index: int = 0
         self.patrol_lap: int = 1
+        self.patrol_consecutive_failures: int = 0
         self.dwell_until_mono: float = 0.0
 
         self._publish_status(
@@ -195,6 +200,7 @@ class NavTaskExecutor(Node):
         self.patrol_loop = False
         self.patrol_index = 0
         self.patrol_lap = 1
+        self.patrol_consecutive_failures = 0
         self.dwell_until_mono = 0.0
 
     def _cancel_active_goal_handle(self) -> None:
@@ -599,6 +605,7 @@ class NavTaskExecutor(Node):
         self.patrol_timeout_sec = timeout_sec
         self.patrol_index = 0
         self.patrol_lap = 1
+        self.patrol_consecutive_failures = 0
 
         self.get_logger().info(
             'Starting patrol %s: route=%s, loop=%s, dwell=%.1fs, leg_timeout=%.1fs'
@@ -839,6 +846,7 @@ class NavTaskExecutor(Node):
         self._clear_active_task()
 
         if status == GoalStatus.STATUS_SUCCEEDED:
+            self.patrol_consecutive_failures = 0
             self.get_logger().info(
                 'Task %s (%s) SUCCEEDED in %.1fs.' % (task_id, wp_name, elapsed)
             )
@@ -908,18 +916,72 @@ class NavTaskExecutor(Node):
                 elapsed_sec=elapsed,
             )
         else:
-            self._clear_patrol()
-            self.get_logger().warn(
-                'Task %s (%s) ABORTED/FAILED (Nav2 status=%d).' % (task_id, wp_name, status)
-            )
-            self._publish_status(
+            self._handle_patrol_leg_failure(
                 task_id=task_id,
-                waypoint_name=wp_name,
-                state='FAILED',
+                wp_name=wp_name,
                 reason='NAV2_ABORTED',
-                distance_remaining=dist,
-                elapsed_sec=elapsed,
+                dist=dist,
+                elapsed=elapsed,
+                detail='Nav2 status=%d' % status,
             )
+
+    def _handle_patrol_leg_failure(
+        self,
+        task_id: str,
+        wp_name: str,
+        reason: str,
+        dist: float,
+        elapsed: float,
+        detail: str = '',
+    ) -> None:
+        """Skip a single failed patrol leg to continue the route; abort if consecutive failures reach limit."""
+        if self.patrol_active and self.patrol_waypoints:
+            self.patrol_consecutive_failures += 1
+            next_idx = self.patrol_index + 1
+            has_next = False
+            if next_idx < len(self.patrol_waypoints):
+                has_next = True
+            elif self.patrol_loop and len(self.patrol_waypoints) > 1:
+                has_next = True
+
+            if (
+                has_next
+                and self.patrol_consecutive_failures < self.patrol_max_consecutive_failures
+            ):
+                if next_idx < len(self.patrol_waypoints):
+                    self.patrol_index = next_idx
+                else:
+                    self.patrol_index = 0
+                    self.patrol_lap += 1
+                next_wp = self.patrol_waypoints[self.patrol_index]
+                self.get_logger().warn(
+                    'Patrol leg %s (%s) failed (%s%s); skipping to next waypoint %s (%d/%d consecutive failures).'
+                    % (
+                        task_id,
+                        wp_name,
+                        reason,
+                        (', ' + detail) if detail else '',
+                        next_wp,
+                        self.patrol_consecutive_failures,
+                        self.patrol_max_consecutive_failures,
+                    )
+                )
+                self._dispatch_current_patrol_leg()
+                return
+
+        self._clear_patrol()
+        self.get_logger().warn(
+            'Task %s (%s) FAILED (%s%s).'
+            % (task_id, wp_name, reason, (', ' + detail) if detail else '')
+        )
+        self._publish_status(
+            task_id=task_id,
+            waypoint_name=wp_name,
+            state='FAILED',
+            reason=reason,
+            distance_remaining=dist,
+            elapsed_sec=elapsed,
+        )
 
     def _on_monitor_timer(self) -> None:
         now = time.monotonic()
@@ -970,19 +1032,18 @@ class NavTaskExecutor(Node):
                 dist = self.distance_remaining
                 self.goal_seq += 1
                 self._cancel_active_goal_handle()
-                self._clear_patrol()
                 self._clear_active_task()
                 self.get_logger().warn(
                     'Task %s (%s) timed out after %.1fs (BLOCKED_TIMEOUT); canceling Nav2 goal.'
                     % (task_id, wp_name, elapsed)
                 )
-                self._publish_status(
+                self._handle_patrol_leg_failure(
                     task_id=task_id,
-                    waypoint_name=wp_name,
-                    state='FAILED',
+                    wp_name=wp_name,
                     reason='BLOCKED_TIMEOUT',
-                    distance_remaining=dist,
-                    elapsed_sec=elapsed,
+                    dist=dist,
+                    elapsed=elapsed,
+                    detail='timeout=%.1fs' % elapsed,
                 )
                 return
 
