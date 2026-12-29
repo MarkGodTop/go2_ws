@@ -44,6 +44,8 @@ if [ "${1:-}" = "stop" ]; then
 
   PATROL_STRAY_PATTERNS=(
     "patrol_nav.launch.py"
+    "ground_segmentation_filter"
+    "topo_route_manager"
     "map_assets_manager"
     "nav_task_executor"
     "rtk_fix_gate"

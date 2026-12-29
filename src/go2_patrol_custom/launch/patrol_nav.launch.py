@@ -2,78 +2,508 @@ import os
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
-from launch.conditions import IfCondition
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription, OpaqueFunction
 from launch.launch_description_sources import PythonLaunchDescriptionSource
-from launch.substitutions import LaunchConfiguration, PythonExpression
+from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
-from launch_ros.parameter_descriptions import ParameterValue
 from nav2_common.launch import RewrittenYaml
 
 
-def generate_launch_description():
+def _as_bool(value: str) -> bool:
+    return str(value).strip().lower() in ('1', 'true', 'yes', 'on')
+
+
+def _build_launch_actions(context, *args, **kwargs):
     pkg_custom = get_package_share_directory('go2_patrol_custom')
-    default_params = os.path.join(pkg_custom, 'config', 'nav2_foxy_go2_params.yaml')
-    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_and_recovery.xml')
-    default_rtk_params = os.path.join(pkg_custom, 'config', 'rtk_ekf_foxy.yaml')
-    default_data_dir = os.path.join(os.getcwd(), 'data')
+    indoor_params = os.path.join(pkg_custom, 'config', 'nav2_foxy_go2_params.yaml')
+    outdoor_params = os.path.join(pkg_custom, 'config', 'nav2_foxy_outdoor_rolling_params.yaml')
 
-    start_driver = LaunchConfiguration('start_driver')
-    map_yaml = LaunchConfiguration('map')
-    params_file = LaunchConfiguration('params_file')
-    bt_xml_file = LaunchConfiguration('bt_xml_file')
-    data_dir = LaunchConfiguration('data_dir')
-    localization_mode = LaunchConfiguration('localization_mode')
-    rtk_params_file = LaunchConfiguration('rtk_params_file')
-    set_initial_pose = LaunchConfiguration('set_initial_pose')
-    initial_pose_x = LaunchConfiguration('initial_pose_x')
-    initial_pose_y = LaunchConfiguration('initial_pose_y')
-    initial_pose_yaw = LaunchConfiguration('initial_pose_yaw')
-    default_task_timeout_sec = LaunchConfiguration('default_task_timeout_sec')
-    use_sim_time = LaunchConfiguration('use_sim_time')
-    autostart = LaunchConfiguration('autostart')
-    scan_topic = LaunchConfiguration('scan_topic')
+    nav_profile = LaunchConfiguration('nav_profile').perform(context).strip().lower()
+    if nav_profile not in ('indoor_static', 'outdoor_rolling'):
+        nav_profile = 'indoor_static'
+    is_outdoor = nav_profile == 'outdoor_rolling'
 
-    is_voxel = IfCondition(PythonExpression(["'", localization_mode, "' == 'voxel'"]))
-    is_amcl = IfCondition(PythonExpression(["'", localization_mode, "' == 'amcl'"]))
-    is_rtk_ekf = IfCondition(PythonExpression(["'", localization_mode, "' == 'rtk_ekf'"]))
-    is_non_amcl = IfCondition(PythonExpression(["'", localization_mode, "' != 'amcl'"]))
-    rtk_enabled_expr = PythonExpression(["'", localization_mode, "' == 'rtk_ekf'"])
+    start_driver = _as_bool(LaunchConfiguration('start_driver').perform(context))
+    map_yaml = LaunchConfiguration('map').perform(context).strip()
+    raw_params_file = LaunchConfiguration('params_file').perform(context).strip()
+    params_file = raw_params_file if raw_params_file else (outdoor_params if is_outdoor else indoor_params)
+    bt_xml_file = LaunchConfiguration('bt_xml_file').perform(context).strip()
+    data_dir = LaunchConfiguration('data_dir').perform(context).strip()
+    localization_mode = LaunchConfiguration('localization_mode').perform(context).strip().lower()
+    rtk_params_file = LaunchConfiguration('rtk_params_file').perform(context).strip()
+
+    set_initial_pose = _as_bool(LaunchConfiguration('set_initial_pose').perform(context))
+    initial_pose_x = float(LaunchConfiguration('initial_pose_x').perform(context))
+    initial_pose_y = float(LaunchConfiguration('initial_pose_y').perform(context))
+    initial_pose_yaw = float(LaunchConfiguration('initial_pose_yaw').perform(context))
+    default_task_timeout_sec = float(LaunchConfiguration('default_task_timeout_sec').perform(context))
+    use_sim_time = _as_bool(LaunchConfiguration('use_sim_time').perform(context))
+    autostart = _as_bool(LaunchConfiguration('autostart').perform(context))
+    scan_topic = LaunchConfiguration('scan_topic').perform(context).strip() or '/scan'
+
+    raw_use_gseg = LaunchConfiguration('use_ground_segmentation').perform(context).strip().lower()
+    use_ground_seg = is_outdoor if raw_use_gseg == 'auto' else _as_bool(raw_use_gseg)
+    input_cloud_topic = (
+        LaunchConfiguration('input_cloud_topic').perform(context).strip()
+        or '/utlidar/cloud_deskewed'
+    )
+    aux_cloud_topic = LaunchConfiguration('aux_cloud_topic').perform(context).strip()
+    ground_max_clouds = max(1, int(LaunchConfiguration('ground_max_clouds').perform(context)))
+
+    enable_geofence_guard = _as_bool(LaunchConfiguration('enable_geofence_guard').perform(context))
+    geofence_stop_margin_m = float(LaunchConfiguration('geofence_stop_margin_m').perform(context))
+    raw_stop_loc = LaunchConfiguration('stop_on_localization_lost').perform(context).strip().lower()
+    stop_on_loc_lost = is_outdoor if raw_stop_loc == 'auto' else _as_bool(raw_stop_loc)
+
+    is_voxel = localization_mode == 'voxel'
+    is_amcl = localization_mode == 'amcl'
+    is_rtk_ekf = localization_mode == 'rtk_ekf'
+    # localization_mode == 'lio_rtk' expects an external 3D LIO+RTK node (e.g. FAST-LIO2 + Mid-360)
+    # publishing `map -> odom` TF and `/localization/status`.
+
+    need_map_server = bool(map_yaml) and (not is_outdoor or is_voxel or is_amcl)
+
+    param_rewrites = {
+        'use_sim_time': str(use_sim_time).lower(),
+        'default_bt_xml_filename': bt_xml_file,
+    }
+    if map_yaml:
+        param_rewrites['yaml_filename'] = map_yaml
 
     configured_params = RewrittenYaml(
         source_file=params_file,
         root_key='',
-        param_rewrites={
-            'use_sim_time': use_sim_time,
-            'yaml_filename': map_yaml,
-            'default_bt_xml_filename': bt_xml_file,
-        },
+        param_rewrites=param_rewrites,
         convert_types=True,
     )
 
     configured_rtk_params = RewrittenYaml(
         source_file=rtk_params_file,
         root_key='',
-        param_rewrites={
-            'use_sim_time': use_sim_time,
-        },
+        param_rewrites={'use_sim_time': str(use_sim_time).lower()},
         convert_types=True,
     )
 
-    actions = [
+    actions = []
+
+    # --- Low-level Go2 driver ---
+    if start_driver:
+        try:
+            pkg_go2_core = get_package_share_directory('go2_core')
+            go2_base_launch = os.path.join(pkg_go2_core, 'launch', 'go2_base.launch.py')
+            actions.append(
+                IncludeLaunchDescription(
+                    PythonLaunchDescriptionSource(go2_base_launch),
+                    launch_arguments={'video_enable': 'false'}.items(),
+                )
+            )
+        except Exception:
+            pass
+
+    # --- Perception pipeline: slope-aware 3D ground segmentation OR legacy fixed-Z scan ---
+    if use_ground_seg:
+        actions.append(
+            Node(
+                package='go2_patrol_custom',
+                executable='ground_segmentation_filter',
+                name='ground_segmentation_filter',
+                output='screen',
+                parameters=[
+                    {
+                        'use_sim_time': use_sim_time,
+                        'input_cloud_topic': input_cloud_topic,
+                        'aux_cloud_topic': aux_cloud_topic,
+                        'obstacle_cloud_topic': '/perception/obstacle_cloud',
+                        'obstacle_scan_topic': scan_topic,
+                        'publish_scan': True,
+                        'target_frame': 'base_link',
+                        'max_clouds': ground_max_clouds,
+                        'min_range': 0.25,
+                        'max_range': 14.0,
+                        'max_slope_deg': 22.0,
+                        'obstacle_min_height': 0.16,
+                        'obstacle_max_height': 1.65,
+                        'voxel_leaf_m': 0.08,
+                    }
+                ],
+            )
+        )
+    elif start_driver:
+        try:
+            get_package_share_directory('go2_perception')
+            actions.extend([
+                Node(
+                    package='go2_perception',
+                    executable='cloud_accumulation',
+                    name='cloud_accumulation',
+                    remappings=[('cloud', '/trans_cloud')],
+                    parameters=[{
+                        'max_clouds': 3,
+                        'min_z': 0.18,
+                        'max_z': 1.35,
+                    }],
+                ),
+                Node(
+                    package='go2_perception',
+                    executable='pointcloud_to_laserscan_node',
+                    name='pointcloud_to_laserscan_node',
+                    remappings=[
+                        ('cloud_in', '/trans_cloud'),
+                        ('scan', scan_topic),
+                    ],
+                    parameters=[{
+                        'target_frame': 'base_link',
+                        'transform_tolerance': 0.15,
+                        'min_height': -0.5,
+                        'max_height': 1.5,
+                        'angle_min': -3.14,
+                        'angle_max': 3.14,
+                        'angle_increment': 0.0087,
+                        'scan_time': 0.065,
+                        'range_min': 0.22,
+                        'range_max': 14.0,
+                        'use_inf': True,
+                        'inf_epsilon': 1.0,
+                    }],
+                ),
+            ])
+        except Exception:
+            pass
+
+    # --- Optional Static Map Server + Localization Lifecycle ---
+    loc_lifecycle_nodes = []
+    if need_map_server:
+        actions.append(
+            Node(
+                package='nav2_map_server',
+                executable='map_server',
+                name='map_server',
+                output='screen',
+                parameters=[configured_params],
+            )
+        )
+        loc_lifecycle_nodes.append('map_server')
+
+    if is_voxel:
+        actions.append(
+            Node(
+                package='go2_patrol_custom',
+                executable='voxel_localizer',
+                name='voxel_localizer',
+                output='screen',
+                parameters=[
+                    {
+                        'use_sim_time': use_sim_time,
+                        'cloud_topic': input_cloud_topic,
+                        'pose_topic': '/utlidar/robot_pose',
+                        'map_topic': '/map',
+                        'initialpose_topic': '/initialpose',
+                        'status_topic': '/localization/status',
+                        'map_frame': 'map',
+                        'odom_frame': 'odom',
+                        'data_dir': data_dir,
+                        'auto_restore_pose': True,
+                        'auto_restore_min_score': 42.0,
+                        'pose_save_interval_sec': 5.0,
+                        'set_initial_pose': set_initial_pose,
+                        'initial_pose.x': initial_pose_x,
+                        'initial_pose.y': initial_pose_y,
+                        'initial_pose.yaw': initial_pose_yaw,
+                        'tf_publish_rate_hz': 20.0,
+                        'tf_future_offset_sec': 0.15,
+                        'match_interval_sec': 0.20,
+                        'obstacle_min_z': 0.18,
+                        'obstacle_max_z': 1.35,
+                        'min_range': 0.25,
+                        'max_range': 13.5,
+                        'downsample_cell_m': 0.10,
+                        'max_scan_points': 320,
+                        'min_scan_points': 20,
+                        'sigma_m': 0.15,
+                        'max_likelihood_dist_m': 0.65,
+                        'track_xy_cells': 4,
+                        'track_yaw_deg': 4.0,
+                        'track_yaw_step_deg': 2.0,
+                        'init_coarse_xy_m': 1.50,
+                        'init_coarse_yaw_deg': 36.0,
+                        'init_xy_cells': 6,
+                        'init_yaw_deg': 6.0,
+                        'init_yaw_step_deg': 1.0,
+                        'prior_xy_weight': 30.0,
+                        'prior_yaw_weight': 180.0,
+                        'min_match_score': 30.0,
+                        'min_score_gain': 1.2,
+                        'alpha_xy': 0.25,
+                        'alpha_yaw': 0.20,
+                        'max_step_xy_m': 0.04,
+                        'max_step_yaw_rad': 0.018,
+                    }
+                ],
+            )
+        )
+
+    if is_amcl:
+        actions.append(
+            Node(
+                package='nav2_amcl',
+                executable='amcl',
+                name='amcl',
+                output='screen',
+                parameters=[
+                    configured_params,
+                    {
+                        'set_initial_pose': set_initial_pose,
+                        'initial_pose.x': initial_pose_x,
+                        'initial_pose.y': initial_pose_y,
+                        'initial_pose.yaw': initial_pose_yaw,
+                    },
+                ],
+            )
+        )
+        loc_lifecycle_nodes.append('amcl')
+
+    if loc_lifecycle_nodes:
+        actions.append(
+            Node(
+                package='nav2_lifecycle_manager',
+                executable='lifecycle_manager',
+                name='lifecycle_manager_localization',
+                output='screen',
+                parameters=[
+                    {'use_sim_time': use_sim_time},
+                    {'autostart': autostart},
+                    {'node_names': loc_lifecycle_nodes},
+                ],
+            )
+        )
+
+    # --- RTK quality gate (enabled in rtk_ekf and lio_rtk modes) ---
+    rtk_gate_enabled = is_rtk_ekf or (localization_mode == 'lio_rtk')
+    actions.append(
+        Node(
+            package='go2_patrol_custom',
+            executable='rtk_fix_gate',
+            name='rtk_fix_gate',
+            output='screen',
+            parameters=[
+                {
+                    'enabled': rtk_gate_enabled,
+                    'input_topic': '/rtk/fix',
+                    'output_topic': '/rtk/fix_filtered',
+                    'publish_loc_status': is_rtk_ekf,
+                }
+            ],
+        )
+    )
+
+    if is_rtk_ekf:
+        actions.extend([
+            Node(
+                package='robot_localization',
+                executable='navsat_transform_node',
+                name='navsat_transform_node',
+                output='screen',
+                parameters=[configured_rtk_params],
+                remappings=[
+                    ('gps/fix', '/rtk/fix_filtered'),
+                    ('odometry/filtered', '/odometry/global'),
+                    ('imu/data', '/imu/data'),
+                ],
+            ),
+            Node(
+                package='robot_localization',
+                executable='ekf_node',
+                name='ekf_filter_node_map',
+                output='screen',
+                parameters=[configured_rtk_params],
+                remappings=[
+                    ('odometry/filtered', '/odometry/global'),
+                ],
+            ),
+        ])
+
+    # --- Navigation (Nav2 Foxy, /cmd_vel remapped to /cmd_vel_nav) ---
+    nav_remappings = [('cmd_vel', '/cmd_vel_nav')]
+    actions.extend([
+        Node(
+            package='nav2_controller',
+            executable='controller_server',
+            output='screen',
+            parameters=[configured_params],
+            remappings=nav_remappings,
+        ),
+        Node(
+            package='nav2_planner',
+            executable='planner_server',
+            name='planner_server',
+            output='screen',
+            parameters=[configured_params],
+        ),
+        Node(
+            package='nav2_recoveries',
+            executable='recoveries_server',
+            name='recoveries_server',
+            output='screen',
+            parameters=[configured_params],
+            remappings=nav_remappings,
+        ),
+        Node(
+            package='nav2_bt_navigator',
+            executable='bt_navigator',
+            name='bt_navigator',
+            output='screen',
+            parameters=[configured_params],
+        ),
+        Node(
+            package='nav2_lifecycle_manager',
+            executable='lifecycle_manager',
+            name='lifecycle_manager_navigation',
+            output='screen',
+            parameters=[
+                {'use_sim_time': use_sim_time},
+                {'autostart': autostart},
+                {
+                    'node_names': [
+                        'controller_server',
+                        'planner_server',
+                        'recoveries_server',
+                        'bt_navigator',
+                    ]
+                },
+            ],
+        ),
+    ])
+
+    # --- Independent Safety Filter (/cmd_vel_nav -> /cmd_vel) + Geofence Hard-Stop ---
+    actions.append(
+        Node(
+            package='go2_patrol_custom',
+            executable='cmd_vel_safety_filter',
+            name='cmd_vel_safety_filter',
+            output='screen',
+            parameters=[
+                {
+                    'cmd_vel_in': '/cmd_vel_nav',
+                    'cmd_vel_out': '/cmd_vel',
+                    'scan_topic': scan_topic,
+                    'max_vx': 0.80 if is_outdoor else 0.70,
+                    'min_vx': -0.25,
+                    'max_vy': 0.15,
+                    'max_wz': 0.75,
+                    'watchdog_timeout': 0.50,
+                    'front_stop_distance': 0.60,
+                    'full_stop_distance': 0.35,
+                    'require_fresh_scan': True,
+                    'smooth_alpha': 0.40,
+                    'enable_geofence_guard': enable_geofence_guard,
+                    'geofence_stop_margin_m': geofence_stop_margin_m,
+                    'geofence_warn_margin_m': max(geofence_stop_margin_m + 0.45, 0.90),
+                    'stop_on_localization_lost': stop_on_loc_lost,
+                }
+            ],
+        )
+    )
+
+    # --- Unified Map Assets Manager (waypoints + keepout zones + /keepout/cloud + /robot/pose) ---
+    actions.append(
+        Node(
+            package='go2_patrol_custom',
+            executable='map_assets_manager',
+            name='map_assets_manager',
+            output='screen',
+            parameters=[
+                {
+                    'data_dir': data_dir,
+                    'frame_id': 'map',
+                    'base_frame': 'base_link',
+                    'localization_mode': localization_mode,
+                    'pose_publish_rate_hz': 5.0,
+                    'publish_keepout_cloud': True,
+                    'keepout_cloud_radius_m': 24.0,
+                    'keepout_cloud_rate_hz': 2.0,
+                }
+            ],
+        )
+    )
+
+    # --- Topological Road Network Manager (data/topo_graph.json + live teach recorder) ---
+    actions.append(
+        Node(
+            package='go2_patrol_custom',
+            executable='topo_route_manager',
+            name='topo_route_manager',
+            output='screen',
+            parameters=[
+                {
+                    'data_dir': data_dir,
+                    'frame_id': 'map',
+                    'record_spacing_m': 10.0,
+                    'record_turn_deg': 28.0,
+                    'max_leg_length_m': 14.0,
+                    'max_snap_dist_m': 25.0,
+                }
+            ],
+        )
+    )
+
+    # --- Task Executor (goto / goto_pose / goto_node / patrol_start -> Nav2) ---
+    actions.append(
+        Node(
+            package='go2_patrol_custom',
+            executable='nav_task_executor',
+            name='nav_task_executor',
+            output='screen',
+            parameters=[
+                {
+                    'action_name': 'navigate_to_pose',
+                    'frame_id': 'map',
+                    'default_timeout_sec': default_task_timeout_sec,
+                    'accept_timeout_sec': 10.0,
+                    'status_rate_hz': 2.0,
+                    'topo_max_leg_length_m': 14.0,
+                    'topo_max_snap_dist_m': 25.0,
+                    'topo_pass_through_radius_m': 1.2 if is_outdoor else 0.0,
+                }
+            ],
+        )
+    )
+
+    return actions
+
+
+def generate_launch_description():
+    pkg_custom = get_package_share_directory('go2_patrol_custom')
+    default_bt_xml = os.path.join(pkg_custom, 'config', 'navigate_w_replanning_and_recovery.xml')
+    default_rtk_params = os.path.join(pkg_custom, 'config', 'rtk_ekf_foxy.yaml')
+    default_data_dir = os.path.join(os.getcwd(), 'data')
+
+    return LaunchDescription([
         DeclareLaunchArgument('start_driver', default_value='true'),
-        DeclareLaunchArgument('map', description='Full path to saved map YAML file'),
-        DeclareLaunchArgument('params_file', default_value=default_params),
+        DeclareLaunchArgument(
+            'nav_profile',
+            default_value='indoor_static',
+            description='Navigation profile: indoor_static (default) or outdoor_rolling (map-free large scene)',
+        ),
+        DeclareLaunchArgument(
+            'map',
+            default_value='',
+            description='Full path to saved map YAML file (optional in outdoor_rolling mode)',
+        ),
+        DeclareLaunchArgument(
+            'params_file',
+            default_value='',
+            description='Optional Nav2 params YAML override (empty = auto-select by nav_profile)',
+        ),
         DeclareLaunchArgument('bt_xml_file', default_value=default_bt_xml),
         DeclareLaunchArgument(
             'data_dir',
             default_value=default_data_dir,
-            description='Persistent directory for waypoints.json and keepout_zones.json',
+            description='Persistent directory for waypoints.json, keepout_zones.json, and topo_graph.json',
         ),
         DeclareLaunchArgument(
             'localization_mode',
             default_value='voxel',
-            description='Localization backend: voxel (default smooth 3D scan-to-map), amcl, or rtk_ekf',
+            description='Localization backend: voxel, amcl, rtk_ekf, or lio_rtk (external 3D LIO+RTK)',
         ),
         DeclareLaunchArgument('rtk_params_file', default_value=default_rtk_params),
         DeclareLaunchArgument('set_initial_pose', default_value='false'),
@@ -84,348 +514,24 @@ def generate_launch_description():
         DeclareLaunchArgument('use_sim_time', default_value='false'),
         DeclareLaunchArgument('autostart', default_value='true'),
         DeclareLaunchArgument('scan_topic', default_value='/scan'),
-    ]
-
-    # Include only low-level Go2 driver + pointcloud-to-scan pipeline (no upstream SLAM/Nav2/RViz/video)
-    try:
-        pkg_go2_core = get_package_share_directory('go2_core')
-        go2_base_launch = os.path.join(pkg_go2_core, 'launch', 'go2_base.launch.py')
-        actions.append(
-            IncludeLaunchDescription(
-                PythonLaunchDescriptionSource(go2_base_launch),
-                condition=IfCondition(start_driver),
-                launch_arguments={'video_enable': 'false'}.items(),
-            )
-        )
-    except Exception:
-        pass
-
-    try:
-        get_package_share_directory('go2_perception')
-        actions.extend([
-            Node(
-                package='go2_perception',
-                executable='cloud_accumulation',
-                name='cloud_accumulation',
-                condition=IfCondition(start_driver),
-                remappings=[('cloud', '/trans_cloud')],
-                parameters=[{
-                    'max_clouds': 3,
-                    'min_z': 0.18,
-                    'max_z': 1.35,
-                }],
-            ),
-            Node(
-                package='go2_perception',
-                executable='pointcloud_to_laserscan_node',
-                name='pointcloud_to_laserscan_node',
-                condition=IfCondition(start_driver),
-                remappings=[
-                    ('cloud_in', '/trans_cloud'),
-                    ('scan', '/scan'),
-                ],
-                parameters=[{
-                    'target_frame': 'base_link',
-                    'transform_tolerance': 0.15,
-                    'min_height': -0.5,
-                    'max_height': 1.5,
-                    'angle_min': -3.14,
-                    'angle_max': 3.14,
-                    'angle_increment': 0.0087,
-                    'scan_time': 0.065,
-                    'range_min': 0.22,
-                    'range_max': 14.0,
-                    'use_inf': True,
-                    'inf_epsilon': 1.0,
-                }],
-            ),
-        ])
-    except Exception:
-        pass
-
-    # --- Static Map Server (always enabled for /map display & map_assets_manager) ---
-    map_server = Node(
-        package='nav2_map_server',
-        executable='map_server',
-        name='map_server',
-        output='screen',
-        parameters=[configured_params],
-    )
-
-    # --- Voxel 3D Scan-to-Map Localization Mode (default, teleport-free) ---
-    voxel_localizer = Node(
-        package='go2_patrol_custom',
-        executable='voxel_localizer',
-        name='voxel_localizer',
-        output='screen',
-        condition=is_voxel,
-        parameters=[
-            {
-                'use_sim_time': use_sim_time,
-                'cloud_topic': '/utlidar/cloud_deskewed',
-                'pose_topic': '/utlidar/robot_pose',
-                'map_topic': '/map',
-                'initialpose_topic': '/initialpose',
-                'status_topic': '/localization/status',
-                'map_frame': 'map',
-                'odom_frame': 'odom',
-                'data_dir': data_dir,
-                'auto_restore_pose': True,
-                'auto_restore_min_score': 42.0,
-                'pose_save_interval_sec': 5.0,
-                'set_initial_pose': ParameterValue(set_initial_pose, value_type=bool),
-                'initial_pose.x': ParameterValue(initial_pose_x, value_type=float),
-                'initial_pose.y': ParameterValue(initial_pose_y, value_type=float),
-                'initial_pose.yaw': ParameterValue(initial_pose_yaw, value_type=float),
-                'tf_publish_rate_hz': 20.0,
-                'tf_future_offset_sec': 0.15,
-                'match_interval_sec': 0.20,
-                'obstacle_min_z': 0.18,
-                'obstacle_max_z': 1.35,
-                'min_range': 0.25,
-                'max_range': 13.5,
-                'downsample_cell_m': 0.10,
-                'max_scan_points': 320,
-                'min_scan_points': 20,
-                'sigma_m': 0.15,
-                'max_likelihood_dist_m': 0.65,
-                'track_xy_cells': 4,
-                'track_yaw_deg': 4.0,
-                'track_yaw_step_deg': 2.0,
-                'init_coarse_xy_m': 1.50,
-                'init_coarse_yaw_deg': 36.0,
-                'init_xy_cells': 6,
-                'init_yaw_deg': 6.0,
-                'init_yaw_step_deg': 1.0,
-                'prior_xy_weight': 30.0,
-                'prior_yaw_weight': 180.0,
-                'min_match_score': 30.0,
-                'min_score_gain': 1.2,
-                'alpha_xy': 0.25,
-                'alpha_yaw': 0.20,
-                'max_step_xy_m': 0.04,
-                'max_step_yaw_rad': 0.018,
-            }
-        ],
-    )
-
-    # --- AMCL Localization Mode ---
-    amcl = Node(
-        package='nav2_amcl',
-        executable='amcl',
-        name='amcl',
-        output='screen',
-        condition=is_amcl,
-        parameters=[
-            configured_params,
-            {
-                'set_initial_pose': ParameterValue(set_initial_pose, value_type=bool),
-                'initial_pose.x': ParameterValue(initial_pose_x, value_type=float),
-                'initial_pose.y': ParameterValue(initial_pose_y, value_type=float),
-                'initial_pose.yaw': ParameterValue(initial_pose_yaw, value_type=float),
-            },
-        ],
-    )
-
-    lifecycle_localization_amcl = Node(
-        package='nav2_lifecycle_manager',
-        executable='lifecycle_manager',
-        name='lifecycle_manager_localization',
-        output='screen',
-        condition=is_amcl,
-        parameters=[
-            {'use_sim_time': use_sim_time},
-            {'autostart': autostart},
-            {'node_names': ['map_server', 'amcl']},
-        ],
-    )
-
-    # --- Map-Server-Only Lifecycle Manager (used by voxel & rtk_ekf modes) ---
-    lifecycle_localization_rtk = Node(
-        package='nav2_lifecycle_manager',
-        executable='lifecycle_manager',
-        name='lifecycle_manager_localization',
-        output='screen',
-        condition=is_non_amcl,
-        parameters=[
-            {'use_sim_time': use_sim_time},
-            {'autostart': autostart},
-            {'node_names': ['map_server']},
-        ],
-    )
-
-    rtk_fix_gate = Node(
-        package='go2_patrol_custom',
-        executable='rtk_fix_gate',
-        name='rtk_fix_gate',
-        output='screen',
-        parameters=[
-            {
-                'enabled': ParameterValue(rtk_enabled_expr, value_type=bool),
-                'input_topic': '/rtk/fix',
-                'output_topic': '/rtk/fix_filtered',
-            }
-        ],
-    )
-
-    navsat_transform = Node(
-        package='robot_localization',
-        executable='navsat_transform_node',
-        name='navsat_transform_node',
-        output='screen',
-        condition=is_rtk_ekf,
-        parameters=[configured_rtk_params],
-        remappings=[
-            ('gps/fix', '/rtk/fix_filtered'),
-            ('odometry/filtered', '/odometry/global'),
-            ('imu/data', '/imu/data'),
-        ],
-    )
-
-    ekf_filter_map = Node(
-        package='robot_localization',
-        executable='ekf_node',
-        name='ekf_filter_node_map',
-        output='screen',
-        condition=is_rtk_ekf,
-        parameters=[configured_rtk_params],
-        remappings=[
-            ('odometry/filtered', '/odometry/global'),
-        ],
-    )
-
-    # --- Navigation (Nav2 Foxy, /cmd_vel remapped to /cmd_vel_nav) ---
-    nav_remappings = [('cmd_vel', '/cmd_vel_nav')]
-
-    controller_server = Node(
-        package='nav2_controller',
-        executable='controller_server',
-        output='screen',
-        parameters=[configured_params],
-        remappings=nav_remappings,
-    )
-
-    planner_server = Node(
-        package='nav2_planner',
-        executable='planner_server',
-        name='planner_server',
-        output='screen',
-        parameters=[configured_params],
-    )
-
-    recoveries_server = Node(
-        package='nav2_recoveries',
-        executable='recoveries_server',
-        name='recoveries_server',
-        output='screen',
-        parameters=[configured_params],
-        remappings=nav_remappings,
-    )
-
-    bt_navigator = Node(
-        package='nav2_bt_navigator',
-        executable='bt_navigator',
-        name='bt_navigator',
-        output='screen',
-        parameters=[configured_params],
-    )
-
-    lifecycle_navigation = Node(
-        package='nav2_lifecycle_manager',
-        executable='lifecycle_manager',
-        name='lifecycle_manager_navigation',
-        output='screen',
-        parameters=[
-            {'use_sim_time': use_sim_time},
-            {'autostart': autostart},
-            {
-                'node_names': [
-                    'controller_server',
-                    'planner_server',
-                    'recoveries_server',
-                    'bt_navigator',
-                ]
-            },
-        ],
-    )
-
-    # --- Independent Safety Filter (/cmd_vel_nav -> /cmd_vel) ---
-    safety_filter = Node(
-        package='go2_patrol_custom',
-        executable='cmd_vel_safety_filter',
-        name='cmd_vel_safety_filter',
-        output='screen',
-        parameters=[
-            {
-                'cmd_vel_in': '/cmd_vel_nav',
-                'cmd_vel_out': '/cmd_vel',
-                'scan_topic': scan_topic,
-                'max_vx': 0.70,
-                'min_vx': -0.25,
-                'max_vy': 0.15,
-                'max_wz': 0.75,
-                'watchdog_timeout': 0.50,
-                'front_stop_distance': 0.60,
-                'full_stop_distance': 0.35,
-                'require_fresh_scan': True,
-                'smooth_alpha': 0.40,
-            }
-        ],
-    )
-
-    # --- Unified Map Assets Manager (waypoints + keepout zones + /map_nav + /keepout/mask + /robot/pose) ---
-    map_assets_manager = Node(
-        package='go2_patrol_custom',
-        executable='map_assets_manager',
-        name='map_assets_manager',
-        output='screen',
-        parameters=[
-            {
-                'data_dir': data_dir,
-                'frame_id': 'map',
-                'base_frame': 'base_link',
-                'localization_mode': localization_mode,
-                'pose_publish_rate_hz': 5.0,
-            }
-        ],
-    )
-
-    # --- Single-Waypoint Task Executor (/nav/task_cmd -> Nav2 -> /nav/task_status) ---
-    nav_task_executor = Node(
-        package='go2_patrol_custom',
-        executable='nav_task_executor',
-        name='nav_task_executor',
-        output='screen',
-        parameters=[
-            {
-                'action_name': 'navigate_to_pose',
-                'frame_id': 'map',
-                'default_timeout_sec': ParameterValue(
-                    default_task_timeout_sec, value_type=float
-                ),
-                'accept_timeout_sec': 10.0,
-                'status_rate_hz': 2.0,
-            }
-        ],
-    )
-
-    actions.extend([
-        map_server,
-        voxel_localizer,
-        amcl,
-        lifecycle_localization_amcl,
-        lifecycle_localization_rtk,
-        rtk_fix_gate,
-        navsat_transform,
-        ekf_filter_map,
-        controller_server,
-        planner_server,
-        recoveries_server,
-        bt_navigator,
-        lifecycle_navigation,
-        safety_filter,
-        map_assets_manager,
-        nav_task_executor,
+        DeclareLaunchArgument(
+            'use_ground_segmentation',
+            default_value='auto',
+            description='auto (true for outdoor_rolling, false for indoor_static), true, or false',
+        ),
+        DeclareLaunchArgument(
+            'input_cloud_topic',
+            default_value='/utlidar/cloud_deskewed',
+            description='Primary 3D LiDAR PointCloud2 topic (L2: /utlidar/cloud_deskewed; Mid-360: /livox/lidar)',
+        ),
+        DeclareLaunchArgument(
+            'aux_cloud_topic',
+            default_value='',
+            description='Optional auxiliary 3D LiDAR topic (e.g. L2 near-field blind-spot fusion with Mid-360)',
+        ),
+        DeclareLaunchArgument('ground_max_clouds', default_value='3'),
+        DeclareLaunchArgument('enable_geofence_guard', default_value='true'),
+        DeclareLaunchArgument('geofence_stop_margin_m', default_value='0.45'),
+        DeclareLaunchArgument('stop_on_localization_lost', default_value='auto'),
+        OpaqueFunction(function=_build_launch_actions),
     ])
-
-    return LaunchDescription(actions)

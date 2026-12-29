@@ -25,9 +25,11 @@ setup(
     entry_points={
         'console_scripts': [
             'cmd_vel_safety_filter = go2_patrol_custom.cmd_vel_safety_filter:main',
+            'ground_segmentation_filter = go2_patrol_custom.ground_segmentation_filter:main',
             'map_assets_manager = go2_patrol_custom.map_assets_manager:main',
             'nav_task_executor = go2_patrol_custom.nav_task_executor:main',
             'rtk_fix_gate = go2_patrol_custom.rtk_fix_gate:main',
+            'topo_route_manager = go2_patrol_custom.topo_route_manager:main',
             'voxel_grid_mapper = go2_patrol_custom.voxel_grid_mapper:main',
             'voxel_localizer = go2_patrol_custom.voxel_localizer:main',
             'web_monitor_server = go2_patrol_custom.web_monitor_server:main',

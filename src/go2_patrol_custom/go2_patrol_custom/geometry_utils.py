@@ -7,7 +7,10 @@ Compatible with Python 3.8+ using only the standard library (math) and numpy.
 import math
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - allow pure-Python polygon helpers without numpy
+    np = None  # type: ignore[assignment]
 
 
 _BOUNDARY_EPS = 1e-9
@@ -193,12 +196,14 @@ def rasterize_zones_onto_grid(
     origin_y: float,
     origin_yaw: float,
     zones: Sequence[Dict[str, Any]],
-) -> np.ndarray:
+) -> Any:
     """Rasterize polygon keepout zones into an int8 (height, width) mask.
 
     Cells inside or on the boundary of any zone are set to 100; outside cells remain 0.
     Supports arbitrary map origin rotation (origin_yaw) via inverse rigid transform.
     """
+    if np is None:
+        raise RuntimeError('numpy is required for rasterize_zones_onto_grid.')
     mask = np.zeros((int(height), int(width)), dtype=np.int8)
     if width <= 0 or height <= 0 or resolution <= 0.0 or not zones:
         return mask
@@ -287,3 +292,104 @@ def rasterize_zones_onto_grid(
             sub[hit] = 100
 
     return mask
+
+
+def sample_keepout_zones_as_points(
+    zones: Sequence[Dict[str, Any]],
+    center_xy: Optional[Tuple[float, float]] = None,
+    radius_m: float = 24.0,
+    edge_spacing_m: float = 0.15,
+    interior_spacing_m: float = 0.80,
+    z_height: float = 0.40,
+    max_points: int = 4000,
+) -> Any:
+    """Sample polygon keepout boundaries (and sparse interior) near `center_xy` as (N, 3) float32.
+
+    Used in map-free outdoor rolling-window Nav2 where ROS 2 Foxy StaticLayer cannot
+    safely resize inside a rolling costmap: publishing nearby keepout zones as a
+    compact PointCloud2 (`/keepout/cloud`) injects crisp lethal obstacles into both
+    rolling `global_costmap` and `local_costmap` with negligible memory/DDS cost.
+    """
+    if np is None:
+        raise RuntimeError('numpy is required for sample_keepout_zones_as_points.')
+    if not zones:
+        return np.empty((0, 3), dtype=np.float32)
+
+    step_edge = max(0.05, float(edge_spacing_m))
+    step_int = max(0.20, float(interior_spacing_m))
+    r_lim = max(1.0, float(radius_m))
+    r_lim2 = r_lim * r_lim
+    cx = float(center_xy[0]) if center_xy is not None else None
+    cy = float(center_xy[1]) if center_xy is not None else None
+
+    xs: List[float] = []
+    ys: List[float] = []
+
+    for zone in zones:
+        if not isinstance(zone, dict):
+            continue
+        pts = zone.get('points')
+        if not isinstance(pts, (list, tuple)) or len(pts) < 3:
+            continue
+
+        poly_x = [float(p[0]) for p in pts]
+        poly_y = [float(p[1]) for p in pts]
+        min_x, max_x = min(poly_x), max(poly_x)
+        min_y, max_y = min(poly_y), max(poly_y)
+
+        # Fast AABB rejection if zone is completely outside crop circle
+        if cx is not None and cy is not None:
+            near_x = min(max(cx, min_x), max_x)
+            near_y = min(max(cy, min_y), max_y)
+            if (cx - near_x) ** 2 + (cy - near_y) ** 2 > r_lim2:
+                continue
+
+        # 1. Sample polygon perimeter edges densely
+        n = len(pts)
+        for i in range(n):
+            x1, y1 = poly_x[i], poly_y[i]
+            x2, y2 = poly_x[(i + 1) % n], poly_y[(i + 1) % n]
+            seg_len = math.hypot(x2 - x1, y2 - y1)
+            steps = max(1, int(math.ceil(seg_len / step_edge)))
+            for k in range(steps):
+                t = k / float(steps)
+                px = x1 + t * (x2 - x1)
+                py = y1 + t * (y2 - y1)
+                if cx is not None and cy is not None:
+                    if (px - cx) ** 2 + (py - cy) ** 2 > r_lim2:
+                        continue
+                xs.append(px)
+                ys.append(py)
+                if len(xs) >= max_points:
+                    break
+            if len(xs) >= max_points:
+                break
+
+        if len(xs) >= max_points:
+            break
+
+        # 2. Sample sparse interior grid clipped to crop window so planner cannot cut inside
+        gx_min = max(min_x, cx - r_lim) if cx is not None else min_x
+        gx_max = min(max_x, cx + r_lim) if cx is not None else max_x
+        gy_min = max(min_y, cy - r_lim) if cy is not None else min_y
+        gy_max = min(max_y, cy + r_lim) if cy is not None else max_y
+        if gx_min <= gx_max and gy_min <= gy_max:
+            gx = gx_min + 0.5 * step_int
+            while gx <= gx_max and len(xs) < max_points:
+                gy = gy_min + 0.5 * step_int
+                while gy <= gy_max and len(xs) < max_points:
+                    if cx is None or ((gx - cx) ** 2 + (gy - cy) ** 2 <= r_lim2):
+                        if point_in_polygon(gx, gy, pts):
+                            xs.append(gx)
+                            ys.append(gy)
+                    gy += step_int
+                gx += step_int
+
+    if not xs:
+        return np.empty((0, 3), dtype=np.float32)
+
+    out = np.empty((len(xs), 3), dtype=np.float32)
+    out[:, 0] = np.asarray(xs, dtype=np.float32)
+    out[:, 1] = np.asarray(ys, dtype=np.float32)
+    out[:, 2] = float(z_height)
+    return out

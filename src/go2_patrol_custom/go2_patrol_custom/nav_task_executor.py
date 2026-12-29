@@ -32,6 +32,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from std_msgs.msg import String
 
 from go2_patrol_custom.geometry_utils import point_near_any_zone
+from go2_patrol_custom.topo_graph import TopoGraph
 
 
 class NavTaskExecutor(Node):
@@ -47,6 +48,9 @@ class NavTaskExecutor(Node):
         self.declare_parameter('pause_on_localization_lost', True)
         self.declare_parameter('loc_status_topic', '/localization/status')
         self.declare_parameter('patrol_max_consecutive_failures', 2)
+        self.declare_parameter('topo_max_leg_length_m', 14.0)
+        self.declare_parameter('topo_max_snap_dist_m', 25.0)
+        self.declare_parameter('topo_pass_through_radius_m', 1.2)
 
         self.action_name = str(self.get_parameter('action_name').value)
         self.frame_id = str(self.get_parameter('frame_id').value).strip() or 'map'
@@ -66,6 +70,15 @@ class NavTaskExecutor(Node):
         )
         self.patrol_max_consecutive_failures = max(
             1, int(self.get_parameter('patrol_max_consecutive_failures').value)
+        )
+        self.topo_max_leg_length_m = max(
+            2.0, float(self.get_parameter('topo_max_leg_length_m').value)
+        )
+        self.topo_max_snap_dist_m = max(
+            2.0, float(self.get_parameter('topo_max_snap_dist_m').value)
+        )
+        self.topo_pass_through_radius_m = max(
+            0.0, float(self.get_parameter('topo_pass_through_radius_m').value)
         )
 
         latched_qos = QoSProfile(
@@ -95,6 +108,12 @@ class NavTaskExecutor(Node):
         self.task_cmd_sub = self.create_subscription(
             String, '/nav/task_cmd', self._on_task_cmd, cmd_qos
         )
+        self.topo_graph_sub = self.create_subscription(
+            String, '/topo/graph', self._on_topo_graph, latched_qos
+        )
+        self.robot_pose_sub = self.create_subscription(
+            String, '/robot/pose', self._on_robot_pose, cmd_qos
+        )
 
         self.task_status_pub = self.create_publisher(String, '/nav/task_status', latched_qos)
         self.cmd_vel_nav_pub = self.create_publisher(Twist, '/cmd_vel_nav', cmd_qos)
@@ -103,6 +122,8 @@ class NavTaskExecutor(Node):
         self.waypoints_ordered: List[str] = []
         self.keepout_zones: List[Dict[str, Any]] = []
         self.loc_health: str = 'UNKNOWN'
+        self.topo_graph: TopoGraph = TopoGraph()
+        self.robot_pose: Optional[Tuple[float, float, float]] = None
 
         # Internal state machine: IDLE | WAITING_ACCEPT | RUNNING | DWELLING
         self.phase: str = 'IDLE'
@@ -128,6 +149,14 @@ class NavTaskExecutor(Node):
         self.patrol_lap: int = 1
         self.patrol_consecutive_failures: int = 0
         self.dwell_until_mono: float = 0.0
+
+        # Topological segmented route state (for goto_node / outdoor road following)
+        self.route_active: bool = False
+        self.route_task_id: str = ''
+        self.route_target_label: str = ''
+        self.route_legs: List[Dict[str, Any]] = []
+        self.route_leg_index: int = 0
+        self.route_handoff_in_flight: bool = False
 
         self._publish_status(
             task_id='',
@@ -175,6 +204,10 @@ class NavTaskExecutor(Node):
             'patrol_index': int(self.patrol_index + 1) if self.patrol_active else 0,
             'patrol_total': len(self.patrol_waypoints) if self.patrol_active else 0,
             'patrol_lap': int(self.patrol_lap) if self.patrol_active else 0,
+            'route_active': bool(self.route_active),
+            'route_leg_index': int(self.route_leg_index + 1) if self.route_active else 0,
+            'route_leg_total': len(self.route_legs) if self.route_active else 0,
+            'route_target': self.route_target_label if self.route_active else '',
             'dwell_remaining_sec': round(dwell_rem, 1),
             'stamp': round(time.time(), 3),
         }
@@ -202,6 +235,14 @@ class NavTaskExecutor(Node):
         self.patrol_lap = 1
         self.patrol_consecutive_failures = 0
         self.dwell_until_mono = 0.0
+
+    def _clear_route(self) -> None:
+        self.route_active = False
+        self.route_task_id = ''
+        self.route_target_label = ''
+        self.route_legs = []
+        self.route_leg_index = 0
+        self.route_handoff_in_flight = False
 
     def _cancel_active_goal_handle(self) -> None:
         handle = self.goal_handle
@@ -303,6 +344,7 @@ class NavTaskExecutor(Node):
                 self.goal_seq += 1
                 self._cancel_active_goal_handle()
                 self._clear_patrol()
+                self._clear_route()
                 self._clear_active_task()
                 self.get_logger().warn(
                     'Active goal %s (%s) invalidated by keepout zone %s (dist=%.2fm); canceling.'
@@ -344,6 +386,7 @@ class NavTaskExecutor(Node):
             self.cmd_vel_nav_pub.publish(Twist())
             self._cancel_active_goal_handle()
             self._clear_patrol()
+            self._clear_route()
             self._clear_active_task()
             self.get_logger().error(
                 'Localization LOST during task %s (%s)! Paused navigation and zeroed /cmd_vel_nav.'
@@ -357,6 +400,26 @@ class NavTaskExecutor(Node):
                 distance_remaining=dist,
                 elapsed_sec=elapsed,
             )
+
+    def _on_topo_graph(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict):
+                self.topo_graph = TopoGraph.from_dict(payload)
+        except Exception as exc:
+            self.get_logger().warn('Failed to parse /topo/graph: %s' % exc)
+
+    def _on_robot_pose(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict) and payload.get('pose_valid'):
+                x = float(payload['x'])
+                y = float(payload['y'])
+                yaw = float(payload.get('yaw', 0.0))
+                if math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw):
+                    self.robot_pose = (x, y, yaw)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------
     # Task command handler
@@ -373,11 +436,21 @@ class NavTaskExecutor(Node):
         cmd = str(payload.get('cmd', '')).strip().lower()
         if cmd == 'goto':
             self._clear_patrol()
-            self._handle_goto(payload)
+            self._clear_route()
+            if payload.get('use_topo'):
+                self._handle_goto_node(payload)
+            else:
+                self._handle_goto(payload)
+        elif cmd == 'goto_node':
+            self._clear_patrol()
+            self._clear_route()
+            self._handle_goto_node(payload)
         elif cmd == 'goto_pose':
             self._clear_patrol()
+            self._clear_route()
             self._handle_goto_pose(payload)
         elif cmd == 'patrol_start':
+            self._clear_route()
             self._handle_patrol_start(payload)
         elif cmd == 'cancel':
             self._handle_cancel(payload)
@@ -447,7 +520,7 @@ class NavTaskExecutor(Node):
             self.goal_seq += 1
             self._cancel_active_goal_handle()
             self._clear_active_task()
-            if not self.patrol_active:
+            if not self.patrol_active and not self.route_active:
                 self._publish_status(
                     task_id=old_task_id,
                     waypoint_name=old_wp_name,
@@ -613,6 +686,86 @@ class NavTaskExecutor(Node):
         )
         self._dispatch_current_patrol_leg()
 
+    def _dispatch_current_route_leg(self) -> None:
+        if not self.route_active or not self.route_legs:
+            return
+        leg = self.route_legs[self.route_leg_index]
+        self.route_handoff_in_flight = False
+        leg_task_id = '%s_S%d' % (self.route_task_id, self.route_leg_index + 1)
+        ok = self._dispatch_goal(
+            task_id=leg_task_id,
+            label=str(leg['label']),
+            tx=float(leg['x']),
+            ty=float(leg['y']),
+            yaw=float(leg.get('yaw', 0.0)),
+            timeout_sec=float(leg.get('timeout_sec', self.default_timeout_sec)),
+            frame_id=self.frame_id,
+        )
+        if not ok:
+            self._clear_route()
+
+    def _handle_goto_node(self, payload: Dict[str, Any]) -> None:
+        task_id = str(payload.get('task_id', '')).strip() or ('route_%d' % int(time.time() * 1000))
+        target = str(
+            payload.get('node_id', payload.get('target', payload.get('waypoint_name', '')))
+        ).strip()
+        if not target:
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name='',
+                state='FAILED',
+                reason='TOPO_NODE_NOT_FOUND',
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        if self.robot_pose is None:
+            self.get_logger().warn('Task %s failed: no valid /robot/pose for topo routing.' % task_id)
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=target,
+                state='FAILED',
+                reason='NO_ROBOT_POSE',
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        max_leg = self._parse_finite_float(payload.get('max_leg_length_m', self.topo_max_leg_length_m))
+        max_snap = self._parse_finite_float(payload.get('max_snap_dist_m', self.topo_max_snap_dist_m))
+        legs, reason = self.topo_graph.build_segmented_legs(
+            start_xy=(self.robot_pose[0], self.robot_pose[1]),
+            target_node_query=target,
+            max_leg_length_m=self.topo_max_leg_length_m if max_leg is None else max_leg,
+            max_snap_dist_m=self.topo_max_snap_dist_m if max_snap is None else max_snap,
+            keepout_zones=self.keepout_zones,
+            keepout_margin_m=self.keepout_safety_margin_m,
+        )
+        if legs is None or not legs:
+            self.get_logger().warn('Topo route %s -> %s failed: %s' % (task_id, target, reason))
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=target,
+                state='FAILED',
+                reason=reason,
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return
+
+        self.route_active = True
+        self.route_task_id = task_id
+        self.route_target_label = target
+        self.route_legs = legs
+        self.route_leg_index = 0
+        self.route_handoff_in_flight = False
+        self.get_logger().info(
+            'Starting topo route %s -> %s (%d segmented legs)'
+            % (task_id, target, len(legs))
+        )
+        self._dispatch_current_route_leg()
+
     def _handle_goto(self, payload: Dict[str, Any]) -> None:
         task_id = str(payload.get('task_id', '')).strip() or ('goto_%d' % int(time.time() * 1000))
         wp_name = str(payload.get('waypoint_name', '')).strip()
@@ -688,12 +841,17 @@ class NavTaskExecutor(Node):
 
     def _handle_cancel(self, payload: Dict[str, Any]) -> None:
         req_task_id = str(payload.get('task_id', '')).strip()
-        if self.phase not in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING') and not self.patrol_active:
+        if (
+            self.phase not in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING')
+            and not self.patrol_active
+            and not self.route_active
+        ):
             self.get_logger().info('Cancel ignored: no active task.')
             return
         if (
             req_task_id
             and not self.patrol_active
+            and not self.route_active
             and req_task_id != self.active_task_id
         ):
             self.get_logger().info(
@@ -702,8 +860,8 @@ class NavTaskExecutor(Node):
             )
             return
 
-        task_id = self.active_task_id or self.patrol_id
-        wp_name = self.active_waypoint_name
+        task_id = self.active_task_id or self.route_task_id or self.patrol_id
+        wp_name = self.active_waypoint_name or self.route_target_label
         elapsed = (
             time.monotonic() - self.task_start_mono if self.task_start_mono > 0.0 else 0.0
         )
@@ -711,6 +869,7 @@ class NavTaskExecutor(Node):
         self.goal_seq += 1
         self._cancel_active_goal_handle()
         self._clear_patrol()
+        self._clear_route()
         self._clear_active_task()
         self.get_logger().info('Canceled task/patrol %s (%s) by command.' % (task_id, wp_name))
         self._publish_status(
@@ -724,9 +883,13 @@ class NavTaskExecutor(Node):
 
     def _handle_stop(self) -> None:
         self.cmd_vel_nav_pub.publish(Twist())
-        if self.phase in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING') or self.patrol_active:
-            task_id = self.active_task_id or self.patrol_id
-            wp_name = self.active_waypoint_name
+        if (
+            self.phase in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING')
+            or self.patrol_active
+            or self.route_active
+        ):
+            task_id = self.active_task_id or self.route_task_id or self.patrol_id
+            wp_name = self.active_waypoint_name or self.route_target_label
             elapsed = (
                 time.monotonic() - self.task_start_mono
                 if self.task_start_mono > 0.0
@@ -736,6 +899,7 @@ class NavTaskExecutor(Node):
             self.goal_seq += 1
             self._cancel_active_goal_handle()
             self._clear_patrol()
+            self._clear_route()
             self._clear_active_task()
             self.get_logger().warn(
                 'Emergency stop received: canceled %s (%s) and zeroed /cmd_vel_nav.'
@@ -827,6 +991,28 @@ class NavTaskExecutor(Node):
         except Exception:
             pass
 
+        # Smooth continuous handoff for intermediate topological transit legs
+        if (
+            self.route_active
+            and not self.route_handoff_in_flight
+            and self.topo_pass_through_radius_m > 0.0
+            and self.route_leg_index + 1 < len(self.route_legs)
+            and self.active_target_xy is not None
+            and self.robot_pose is not None
+        ):
+            cur_leg = self.route_legs[self.route_leg_index]
+            if cur_leg.get('is_transit', False):
+                tx, ty = self.active_target_xy
+                euclid_rem = math.hypot(tx - self.robot_pose[0], ty - self.robot_pose[1])
+                if euclid_rem <= self.topo_pass_through_radius_m:
+                    self.route_handoff_in_flight = True
+                    self.route_leg_index += 1
+                    self.get_logger().info(
+                        'Topo transit leg reached within %.2fm; smooth handoff to leg %d/%d.'
+                        % (euclid_rem, self.route_leg_index + 1, len(self.route_legs))
+                    )
+                    self._dispatch_current_route_leg()
+
     def _on_result(self, seq: int, future: Any) -> None:
         if seq != self.goal_seq:
             return
@@ -850,6 +1036,23 @@ class NavTaskExecutor(Node):
             self.get_logger().info(
                 'Task %s (%s) SUCCEEDED in %.1fs.' % (task_id, wp_name, elapsed)
             )
+            if self.route_active and self.route_legs:
+                if self.route_leg_index + 1 < len(self.route_legs):
+                    self.route_leg_index += 1
+                    self._dispatch_current_route_leg()
+                    return
+                final_target = self.route_target_label or wp_name
+                final_task = self.route_task_id or task_id
+                self._clear_route()
+                self._publish_status(
+                    task_id=final_task,
+                    waypoint_name=final_target,
+                    state='SUCCEEDED',
+                    reason='ROUTE_COMPLETED',
+                    distance_remaining=0.0,
+                    elapsed_sec=elapsed,
+                )
+                return
             if self.patrol_active and self.patrol_waypoints:
                 next_idx = self.patrol_index + 1
                 has_more = False
@@ -906,6 +1109,7 @@ class NavTaskExecutor(Node):
             )
         elif status == GoalStatus.STATUS_CANCELED:
             self._clear_patrol()
+            self._clear_route()
             self.get_logger().info('Task %s (%s) CANCELED.' % (task_id, wp_name))
             self._publish_status(
                 task_id=task_id,
@@ -983,6 +1187,7 @@ class NavTaskExecutor(Node):
                 return
 
         self._clear_patrol()
+        self._clear_route()
         self.get_logger().warn(
             'Task %s (%s) FAILED (%s%s).'
             % (task_id, wp_name, reason, (', ' + detail) if detail else '')
@@ -1022,6 +1227,7 @@ class NavTaskExecutor(Node):
                 self.goal_seq += 1
                 self._cancel_active_goal_handle()
                 self._clear_patrol()
+                self._clear_route()
                 self._clear_active_task()
                 self.get_logger().error(
                     'Task %s (%s) failed: Nav2 accept timeout (%.1fs).'

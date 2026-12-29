@@ -25,14 +25,17 @@ from nav_msgs.msg import OccupancyGrid
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.time import Time
+from sensor_msgs.msg import PointCloud2
 from std_msgs.msg import String
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from go2_patrol_custom.geometry_utils import (
     quaternion_to_yaw,
     rasterize_zones_onto_grid,
+    sample_keepout_zones_as_points,
     validate_polygon,
 )
+from go2_patrol_custom.ground_segmentation_filter import pack_xyz_to_pointcloud2
 
 
 def _is_finite_number(value: Any) -> bool:
@@ -95,6 +98,9 @@ class MapAssetsManager(Node):
         self.declare_parameter('base_frame', 'base_link')
         self.declare_parameter('localization_mode', 'amcl')
         self.declare_parameter('pose_publish_rate_hz', 5.0)
+        self.declare_parameter('publish_keepout_cloud', True)
+        self.declare_parameter('keepout_cloud_radius_m', 24.0)
+        self.declare_parameter('keepout_cloud_rate_hz', 2.0)
 
         raw_data_dir = str(self.get_parameter('data_dir').value).strip()
         self.data_dir = raw_data_dir if raw_data_dir else os.path.join(os.getcwd(), 'data')
@@ -104,6 +110,13 @@ class MapAssetsManager(Node):
             str(self.get_parameter('localization_mode').value).strip() or 'amcl'
         )
         pose_rate_hz = float(self.get_parameter('pose_publish_rate_hz').value)
+        self.publish_keepout_cloud = bool(self.get_parameter('publish_keepout_cloud').value)
+        self.keepout_cloud_radius_m = max(
+            4.0, float(self.get_parameter('keepout_cloud_radius_m').value)
+        )
+        keepout_cloud_rate_hz = max(
+            0.5, float(self.get_parameter('keepout_cloud_rate_hz').value)
+        )
 
         os.makedirs(self.data_dir, exist_ok=True)
         self.waypoints_path = os.path.join(self.data_dir, 'waypoints.json')
@@ -124,6 +137,7 @@ class MapAssetsManager(Node):
         self.raw_map_array: Optional[np.ndarray] = None
         self.rtk_status: str = 'NO_FIX' if self.localization_mode == 'rtk_ekf' else 'DISABLED'
         self._tf_warned: bool = False
+        self.latest_robot_xy: Optional[tuple] = None
 
         latched_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -145,6 +159,7 @@ class MapAssetsManager(Node):
         self.keepout_ack_pub = self.create_publisher(String, '/keepout/ack', cmd_qos)
         self.map_nav_pub = self.create_publisher(OccupancyGrid, '/map_nav', latched_qos)
         self.keepout_mask_pub = self.create_publisher(OccupancyGrid, '/keepout/mask', latched_qos)
+        self.keepout_cloud_pub = self.create_publisher(PointCloud2, '/keepout/cloud', cmd_qos)
         self.robot_pose_pub = self.create_publisher(String, '/robot/pose', cmd_qos)
         self.initial_pose_pub = self.create_publisher(
             PoseWithCovarianceStamped, '/initialpose', cmd_qos
@@ -183,6 +198,11 @@ class MapAssetsManager(Node):
 
         period = 1.0 / max(0.5, pose_rate_hz)
         self.pose_timer = self.create_timer(period, self._on_pose_timer)
+        self.keepout_cloud_timer = (
+            self.create_timer(1.0 / keepout_cloud_rate_hz, self._on_keepout_cloud_timer)
+            if self.publish_keepout_cloud
+            else None
+        )
 
         self.get_logger().info(
             'map_assets_manager ready: data_dir=%s, waypoints=%d, keepout_zones=%d, loc_mode=%s'
@@ -555,7 +575,12 @@ class MapAssetsManager(Node):
         self._publish_nav_maps(clear_costmaps=False)
 
     def _publish_nav_maps(self, clear_costmaps: bool) -> None:
+        if self.publish_keepout_cloud:
+            self._publish_keepout_cloud_once()
+
         if self.raw_map_msg is None or self.raw_map_array is None:
+            if clear_costmaps:
+                self._clear_costmaps_async()
             return
 
         info = self.raw_map_msg.info
@@ -675,6 +700,26 @@ class MapAssetsManager(Node):
         except Exception:
             pass
 
+    def _publish_keepout_cloud_once(self) -> None:
+        pts = sample_keepout_zones_as_points(
+            zones=self.keepout_zones,
+            center_xy=self.latest_robot_xy,
+            radius_m=self.keepout_cloud_radius_m,
+            edge_spacing_m=0.15,
+            interior_spacing_m=0.80,
+            z_height=0.40,
+        )
+        now_msg = self.get_clock().now().to_msg()
+        cloud_msg = pack_xyz_to_pointcloud2(pts, self.frame_id, now_msg)
+        self.keepout_cloud_pub.publish(cloud_msg)
+
+    def _on_keepout_cloud_timer(self) -> None:
+        if not self.publish_keepout_cloud:
+            return
+        if not self.keepout_zones:
+            return
+        self._publish_keepout_cloud_once()
+
     def _on_pose_timer(self) -> None:
         now_wall = time.time()
         try:
@@ -682,6 +727,7 @@ class MapAssetsManager(Node):
             t = tf_msg.transform.translation
             r = tf_msg.transform.rotation
             yaw = quaternion_to_yaw(r.x, r.y, r.z, r.w)
+            self.latest_robot_xy = (float(t.x), float(t.y))
             payload = {
                 'frame_id': self.frame_id,
                 'pose_valid': True,
