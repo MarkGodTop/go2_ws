@@ -977,6 +977,13 @@
               <label for="inputTimeout" style="color:var(--text-muted);">单点超时 (s):</label>
               <input id="inputTimeout" class="input-sm mono" type="number" min="5" max="600" step="5" value="60" />
             </div>
+            <div class="row-controls" style="margin-top:6px;">
+              <label for="inputDwell" style="color:var(--text-muted);">停留 (s):</label>
+              <input id="inputDwell" class="input-sm mono" type="number" min="0" max="120" step="1" value="2" style="width:52px;" />
+              <label class="layer-check" style="margin-left:2px;"><input type="checkbox" id="chkPatrolLoop" checked />循环</label>
+              <button id="btnStartPatrol" type="button" class="btn success" style="margin-left:auto;">顺序巡检</button>
+              <button id="btnStopPatrol" type="button" class="btn warn" style="display:none;margin-left:auto;">停止巡检</button>
+            </div>
             <div id="waypointList" class="asset-list">
               <div class="empty-tip">暂无点位，可在地图上“添加点位”或点击“以当前位姿存点”。</div>
             </div>
@@ -1130,6 +1137,10 @@
       const waypointListEl = document.getElementById('waypointList');
       const keepoutListEl = document.getElementById('keepoutList');
       const inputTimeout = document.getElementById('inputTimeout');
+      const inputDwell = document.getElementById('inputDwell');
+      const chkPatrolLoop = document.getElementById('chkPatrolLoop');
+      const btnStartPatrol = document.getElementById('btnStartPatrol');
+      const btnStopPatrol = document.getElementById('btnStopPatrol');
 
       const drawSubbar = document.getElementById('drawSubbar');
       const drawStatusText = document.getElementById('drawStatusText');
@@ -1864,8 +1875,21 @@
         const pose = telemetry.pose || {};
         if (pose.valid) {
           if (pose.frame === 'map') {
-            badgeFrame.textContent = 'TF: map';
-            badgeFrame.className = 'badge ok';
+            const locHealth = String(pose.loc_health || '').toUpperCase();
+            const locScore = pose.loc_score;
+            if (locHealth === 'LOST') {
+              badgeFrame.textContent = 'TF: map · 失锁!';
+              badgeFrame.className = 'badge err';
+            } else if (locHealth === 'COASTING') {
+              badgeFrame.textContent = 'TF: map · 滑行';
+              badgeFrame.className = 'badge info';
+            } else if (typeof locScore === 'number' && Number.isFinite(locScore) && locScore > 0) {
+              badgeFrame.textContent = 'TF: map · ' + Math.round(locScore) + '分';
+              badgeFrame.className = locHealth === 'WEAK' ? 'badge warn' : 'badge ok';
+            } else {
+              badgeFrame.textContent = 'TF: map';
+              badgeFrame.className = 'badge ok';
+            }
           } else {
             badgeFrame.textContent = 'TF: ' + (pose.frame || 'odom') + ' (未标定)';
             badgeFrame.className = 'badge warn';
@@ -1894,14 +1918,28 @@
         const reason = String(ts.reason || '');
         const dist = Number(ts.distance_remaining || 0).toFixed(2);
         const elapsed = Number(ts.elapsed_sec || 0).toFixed(1);
+        const patrolActive = Boolean(ts.patrol_active);
+        const patrolTag = patrolActive
+          ? ('[巡检' + (ts.patrol_loop ? '第' + (ts.patrol_lap || 1) + '圈 ' : ' ') +
+             (ts.patrol_index || 1) + '/' + (ts.patrol_total || 1) + '] ')
+          : '';
 
         if (state === 'RUNNING') {
-          badgeTask.textContent = '任务: RUNNING (' + (ts.waypoint_name || '') + ' ' + dist + 'm)';
-          badgeTask.className = 'badge info';
-          activeTaskCard.style.display = 'flex';
-          activeTaskText.textContent =
-            '目标: ' + (ts.waypoint_name || '--') +
-            ' | 剩余: ' + dist + ' m | 耗时: ' + elapsed + ' s';
+          if (reason === 'PATROL_DWELL') {
+            const dwellRem = Number(ts.dwell_remaining_sec || 0).toFixed(1);
+            badgeTask.textContent = '任务: ' + patrolTag + (ts.waypoint_name || '') + ' 停留 ' + dwellRem + 's';
+            badgeTask.className = 'badge info';
+            activeTaskCard.style.display = 'flex';
+            activeTaskText.textContent =
+              patrolTag + '已到点 ' + (ts.waypoint_name || '--') + ' | 停留剩余: ' + dwellRem + ' s';
+          } else {
+            badgeTask.textContent = '任务: ' + patrolTag + 'RUNNING (' + (ts.waypoint_name || '') + ' ' + dist + 'm)';
+            badgeTask.className = 'badge info';
+            activeTaskCard.style.display = 'flex';
+            activeTaskText.textContent =
+              patrolTag + '目标: ' + (ts.waypoint_name || '--') +
+              ' | 剩余: ' + dist + ' m | 耗时: ' + elapsed + ' s';
+          }
         } else {
           activeTaskCard.style.display = 'none';
           badgeTask.textContent = '任务: ' + state + (reason && reason !== 'OK' ? ' (' + reason + ')' : '');
@@ -1944,9 +1982,14 @@
         sectionKeepout.classList.toggle('dimmed', !assetsOnline);
         btnSaveCurrentPose.disabled = !assetsOnline || !pose.valid;
         btnClearKeepout.disabled = !assetsOnline;
+        const wpListArr = Array.isArray(telemetry.waypoints) ? telemetry.waypoints : [];
+        btnStartPatrol.style.display = patrolActive ? 'none' : 'inline-flex';
+        btnStopPatrol.style.display = patrolActive ? 'inline-flex' : 'none';
+        btnStartPatrol.disabled = !assetsOnline || !executorOnline || wpListArr.length === 0;
+        btnStopPatrol.disabled = !executorOnline;
 
         renderWaypointList(
-          Array.isArray(telemetry.waypoints) ? telemetry.waypoints : [],
+          wpListArr,
           assetsOnline,
           executorOnline
         );
@@ -2573,6 +2616,35 @@
         const tid = (telemetry && telemetry.task_status) ? telemetry.task_status.task_id : '';
         const res = await apiPost('/api/nav/cancel', { task_id: tid || '' });
         if (res) showToast('已发送取消任务指令', true);
+      });
+
+      btnStartPatrol.addEventListener('click', async function () {
+        const wps = (telemetry && Array.isArray(telemetry.waypoints)) ? telemetry.waypoints : [];
+        if (!wps.length) {
+          showToast('点位库为空，请先添加巡检点位', false);
+          return;
+        }
+        const dwellRaw = parseFloat(inputDwell.value);
+        const dwellSec = (isFinite(dwellRaw) && dwellRaw >= 0) ? dwellRaw : 2.0;
+        const names = wps.map(function (w) { return String(w.name || ''); }).filter(Boolean);
+        const res = await apiPost('/api/nav/patrol_start', {
+          waypoints: names,
+          loop: Boolean(chkPatrolLoop.checked),
+          dwell_sec: dwellSec,
+          timeout_sec: getTimeoutSec(),
+        });
+        if (res) {
+          showToast(
+            '已启动顺序巡检 (' + names.join(' -> ') + (chkPatrolLoop.checked ? ', 循环' : '') + ')',
+            true
+          );
+        }
+      });
+
+      btnStopPatrol.addEventListener('click', async function () {
+        tempGoal = null;
+        const res = await apiPost('/api/nav/cancel', {});
+        if (res) showToast('已停止连续巡检', true);
       });
 
       btnSaveMap.addEventListener('click', async function () {

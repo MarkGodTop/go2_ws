@@ -110,9 +110,9 @@ def generate_launch_description():
                 condition=IfCondition(start_driver),
                 remappings=[('cloud', '/trans_cloud')],
                 parameters=[{
-                    'max_clouds': 4,
-                    'min_z': 0.25,
-                    'max_z': 1.25,
+                    'max_clouds': 3,
+                    'min_z': 0.18,
+                    'max_z': 1.35,
                 }],
             ),
             Node(
@@ -133,7 +133,7 @@ def generate_launch_description():
                     'angle_max': 3.14,
                     'angle_increment': 0.0087,
                     'scan_time': 0.065,
-                    'range_min': 0.25,
+                    'range_min': 0.22,
                     'range_max': 12.0,
                     'use_inf': True,
                     'inf_epsilon': 1.0,
@@ -182,6 +182,7 @@ def generate_launch_description():
                 'lock_confirmed_walls': True,
                 'free_erode_min_range': 0.85,
                 'enable_xy_alignment': True,
+                'enable_yaw_alignment': True,
                 'match_search_cells': 5,
                 'match_prior_weight': 0.08,
                 'match_min_overlap': 0.25,
@@ -286,6 +287,7 @@ def generate_launch_description():
                 'front_stop_distance': 0.45,
                 'full_stop_distance': 0.30,
                 'require_fresh_scan': True,
+                'smooth_alpha': 0.40,
             }
         ],
     )

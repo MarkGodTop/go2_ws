@@ -689,6 +689,7 @@ class WebMonitorNode(Node):
         }
         self._safety_status: str = 'UNKNOWN'
         self._rtk_status: Dict[str, Any] = {'mode': 'DISABLED'}
+        self._loc_status: Dict[str, Any] = {}
         self._lowstate_throttle_mono: float = 0.0
         self._sportstate_throttle_mono: float = 0.0
         self._lowstate_raw: Optional[Dict[str, Any]] = None
@@ -738,6 +739,9 @@ class WebMonitorNode(Node):
         )
         self.rtk_status_sub = self.create_subscription(
             String, '/rtk/status', self._on_rtk_status, latched_qos
+        )
+        self.loc_status_sub = self.create_subscription(
+            String, '/localization/status', self._on_loc_status, latched_qos
         )
         self.robot_pose_sub = self.create_subscription(
             String, '/robot/pose', self._on_robot_pose, cmd_qos
@@ -922,6 +926,15 @@ class WebMonitorNode(Node):
         except Exception:
             pass
 
+    def _on_loc_status(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if isinstance(payload, dict):
+                with self._lock:
+                    self._loc_status = payload
+        except Exception:
+            pass
+
     def _on_robot_pose(self, msg: String) -> None:
         try:
             payload = json.loads(msg.data)
@@ -1008,6 +1021,8 @@ class WebMonitorNode(Node):
 
         with self._lock:
             loc_mode = self._robot_pose_loc_mode or ('slam' if used_frame == self.map_frame else 'odom')
+            loc_score = self._loc_status.get('score')
+            loc_health = self._loc_status.get('health', '')
             self._pose = {
                 'valid': True,
                 'frame': used_frame,
@@ -1015,6 +1030,8 @@ class WebMonitorNode(Node):
                 'y': round(y, 4),
                 'yaw': round(yaw, 4),
                 'loc_mode': loc_mode,
+                'loc_score': loc_score if isinstance(loc_score, (int, float)) else None,
+                'loc_health': str(loc_health) if loc_health else '',
             }
             if used_frame != self._trail_frame:
                 self._trail.clear()
@@ -1253,6 +1270,34 @@ class WebMonitorNode(Node):
         )
         return {'ok': True, 'task_id': task_id, 'message': 'goto dispatched'}
 
+    def publish_nav_patrol_start(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        raw_wps = data.get('waypoints')
+        waypoints: List[str] = []
+        if isinstance(raw_wps, list):
+            waypoints = [str(w).strip() for w in raw_wps if str(w).strip()]
+        loop = bool(data.get('loop', False))
+        dwell_sec = _parse_finite_float(data.get('dwell_sec', 2.0), 'dwell_sec')
+        if dwell_sec < 0.0 or dwell_sec > 300.0:
+            raise ValueError('dwell_sec must be within [0, 300].')
+        timeout_sec = _parse_finite_float(data.get('timeout_sec', 60.0), 'timeout_sec')
+        if timeout_sec <= 0.0:
+            raise ValueError('timeout_sec must be > 0.')
+        task_id = str(data.get('task_id', '')).strip() or (
+            'web_patrol_%d' % int(time.time() * 1000)
+        )
+        self._publish_json_str(
+            self.task_cmd_pub,
+            {
+                'cmd': 'patrol_start',
+                'task_id': task_id,
+                'waypoints': waypoints,
+                'loop': loop,
+                'dwell_sec': dwell_sec,
+                'timeout_sec': timeout_sec,
+            },
+        )
+        return {'ok': True, 'task_id': task_id, 'message': 'patrol started'}
+
     def publish_nav_goto_pose(self, data: Dict[str, Any]) -> Dict[str, Any]:
         x = _parse_finite_float(data.get('x'), 'x')
         y = _parse_finite_float(data.get('y'), 'y')
@@ -1487,6 +1532,8 @@ def _make_handler(node: WebMonitorNode):
                     res = node.publish_keepout_clear()
                 elif path == '/api/nav/goto':
                     res = node.publish_nav_goto(data)
+                elif path == '/api/nav/patrol_start':
+                    res = node.publish_nav_patrol_start(data)
                 elif path == '/api/nav/goto_pose':
                     res = node.publish_nav_goto_pose(data)
                 elif path == '/api/nav/cancel':

@@ -49,6 +49,9 @@ class CmdVelSafetyFilter(Node):
         self.declare_parameter('min_valid_range', 0.18)
         self.declare_parameter('publish_rate_hz', 20.0)
         self.declare_parameter('smooth_alpha', 0.40)
+        self.declare_parameter('idle_zero_burst_count', 10)
+        self.declare_parameter('deadzone_linear', 0.02)
+        self.declare_parameter('deadzone_angular', 0.04)
 
         cmd_in = self.get_parameter('cmd_vel_in').get_parameter_value().string_value
         cmd_out = self.get_parameter('cmd_vel_out').get_parameter_value().string_value
@@ -76,6 +79,7 @@ class CmdVelSafetyFilter(Node):
         self._smooth_vx: float = 0.0
         self._smooth_vy: float = 0.0
         self._smooth_wz: float = 0.0
+        self._idle_zero_sent_count: int = 0
 
         period = 1.0 / max(1.0, rate_hz)
         self.timer = self.create_timer(period, self._on_timer)
@@ -89,6 +93,7 @@ class CmdVelSafetyFilter(Node):
     def _on_cmd_vel(self, msg: Twist) -> None:
         self.last_cmd = msg
         self.last_cmd_time = self._now_sec()
+        self._idle_zero_sent_count = 0
 
     def _on_scan(self, msg: LaserScan) -> None:
         self.last_scan_time = self._now_sec()
@@ -144,12 +149,16 @@ class CmdVelSafetyFilter(Node):
 
         out = Twist()
 
-        # 1. Watchdog check
+        # 1. Watchdog check: send a bounded zero-velocity stop burst, then go silent
+        # so the operator's handheld Unitree remote is not fought by 20 Hz StopMove().
+        idle_burst = max(1, int(self.get_parameter('idle_zero_burst_count').value))
         if self.last_cmd_time is None or (now - self.last_cmd_time) > wd_timeout:
             self._smooth_vx = 0.0
             self._smooth_vy = 0.0
             self._smooth_wz = 0.0
-            self.cmd_pub.publish(out)
+            if self._idle_zero_sent_count < idle_burst:
+                self.cmd_pub.publish(out)
+                self._idle_zero_sent_count += 1
             self._publish_status('IDLE_WATCHDOG_ZERO')
             return
 
@@ -186,7 +195,7 @@ class CmdVelSafetyFilter(Node):
         else:
             self._publish_status('OK')
 
-        # 4. Gentle EMA smoothing on normal motion to eliminate DWB discrete velocity jitter
+        # 4. Gentle EMA smoothing + deadzone snap to prevent DWB discrete velocity jitter
         is_zero_cmd = (abs(vx) < 1e-4 and abs(vy) < 1e-4 and abs(wz) < 1e-4)
         alpha = clamp(float(self.get_parameter('smooth_alpha').value), 0.05, 1.0)
         if bypass_smooth or is_zero_cmd or alpha >= 0.999:
@@ -197,6 +206,14 @@ class CmdVelSafetyFilter(Node):
             self._smooth_vx += alpha * (vx - self._smooth_vx)
             self._smooth_vy += alpha * (vy - self._smooth_vy)
             self._smooth_wz += alpha * (wz - self._smooth_wz)
+            dz_lin = max(0.0, float(self.get_parameter('deadzone_linear').value))
+            dz_ang = max(0.0, float(self.get_parameter('deadzone_angular').value))
+            if abs(vx) < dz_lin and abs(self._smooth_vx) < dz_lin:
+                self._smooth_vx = 0.0
+            if abs(vy) < dz_lin and abs(self._smooth_vy) < dz_lin:
+                self._smooth_vy = 0.0
+            if abs(wz) < dz_ang and abs(self._smooth_wz) < dz_ang:
+                self._smooth_wz = 0.0
 
         out.linear.x = self._smooth_vx
         out.linear.y = self._smooth_vy

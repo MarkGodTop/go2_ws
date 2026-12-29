@@ -5,7 +5,7 @@ Compatible with Python 3.8+ using only the standard library (math) and numpy.
 """
 
 import math
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -99,6 +99,29 @@ def point_in_polygon(x: float, y: float, polygon: Sequence[Sequence[float]]) -> 
     return inside
 
 
+def _point_segment_distance_sq(
+    px: float,
+    py: float,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+) -> float:
+    dx = x2 - x1
+    dy = y2 - y1
+    seg_len2 = dx * dx + dy * dy
+    if seg_len2 <= _BOUNDARY_EPS * _BOUNDARY_EPS:
+        return (px - x1) ** 2 + (py - y1) ** 2
+    t = ((px - x1) * dx + (py - y1) * dy) / seg_len2
+    if t < 0.0:
+        t = 0.0
+    elif t > 1.0:
+        t = 1.0
+    proj_x = x1 + t * dx
+    proj_y = y1 + t * dy
+    return (px - proj_x) ** 2 + (py - proj_y) ** 2
+
+
 def point_in_any_zone(x: float, y: float, zones: Sequence[Dict[str, Any]]) -> Optional[str]:
     """Return the first keepout zone id containing (x, y), or None."""
     if not (math.isfinite(x) and math.isfinite(y)):
@@ -112,6 +135,54 @@ def point_in_any_zone(x: float, y: float, zones: Sequence[Dict[str, Any]]) -> Op
         if point_in_polygon(x, y, pts):
             return str(zone.get('id', ''))
     return None
+
+
+def point_near_any_zone(
+    x: float,
+    y: float,
+    zones: Sequence[Dict[str, Any]],
+    margin_m: float = 0.32,
+) -> Optional[Tuple[str, float]]:
+    """Check if (x, y) is inside or within margin_m of any keepout polygon.
+
+    Returns (zone_id, distance_m) where distance_m == 0.0 means inside/on boundary,
+    0.0 < distance_m <= margin_m means within inflation collision margin, or None.
+    """
+    if not (math.isfinite(x) and math.isfinite(y)):
+        return None
+    margin = max(0.0, float(margin_m))
+    margin_sq = margin * margin
+
+    best_hit: Optional[Tuple[str, float]] = None
+    for zone in zones:
+        if not isinstance(zone, dict):
+            continue
+        pts = zone.get('points')
+        if not isinstance(pts, (list, tuple)) or len(pts) < 3:
+            continue
+        zid = str(zone.get('id', ''))
+        if point_in_polygon(x, y, pts):
+            return (zid, 0.0)
+        if margin <= 0.0:
+            continue
+
+        min_d2 = float('inf')
+        x1 = float(pts[-1][0])
+        y1 = float(pts[-1][1])
+        for pt in pts:
+            x2 = float(pt[0])
+            y2 = float(pt[1])
+            d2 = _point_segment_distance_sq(x, y, x1, y1, x2, y2)
+            if d2 < min_d2:
+                min_d2 = d2
+            x1, y1 = x2, y2
+
+        if min_d2 <= margin_sq:
+            dist = math.sqrt(max(0.0, min_d2))
+            if best_hit is None or dist < best_hit[1]:
+                best_hit = (zid, dist)
+
+    return best_hit
 
 
 def rasterize_zones_onto_grid(

@@ -134,13 +134,18 @@ class VoxelGrid2DAccumulator:
         lock_confirmed_walls: bool = True,
         free_erode_min_range: float = 0.85,
         enable_xy_alignment: bool = True,
+        enable_yaw_alignment: bool = True,
         match_search_cells: int = 5,
+        match_yaw_deg: float = 0.8,
+        match_yaw_step_deg: float = 0.4,
         match_prior_weight: float = 0.08,
+        match_yaw_prior_weight: float = 0.25,
         match_min_overlap: float = 0.25,
         match_min_gain: float = 0.15,
         match_max_step_cells: int = 4,
         match_min_map_cells: int = 40,
         match_min_scan_cells: int = 15,
+        match_min_yaw_scan_cells: int = 60,
         match_max_scan_points: int = 500,
     ) -> None:
         self.resolution = float(resolution)
@@ -175,16 +180,24 @@ class VoxelGrid2DAccumulator:
         self.lock_confirmed_walls = bool(lock_confirmed_walls)
         self.free_erode_min_range_sq = max(0.0, float(free_erode_min_range)) ** 2
 
-        # Correlative XY scan-to-map alignment parameters
+        # Correlative XY + micro-yaw scan-to-map alignment parameters
         self.enable_xy_alignment = bool(enable_xy_alignment)
+        self.enable_yaw_alignment = bool(enable_yaw_alignment)
         self.match_search_cells = max(1, int(match_search_cells))
         self.match_prior_weight = float(match_prior_weight)
+        self.match_yaw_prior_weight = float(match_yaw_prior_weight)
         self.match_min_overlap = float(match_min_overlap)
         self.match_min_gain = float(match_min_gain)
         self.match_max_step_cells = max(1, int(match_max_step_cells))
         self.match_min_map_cells = max(10, int(match_min_map_cells))
         self.match_min_scan_cells = max(5, int(match_min_scan_cells))
+        self.match_min_yaw_scan_cells = max(25, int(match_min_yaw_scan_cells))
         self.match_max_scan_points = max(64, int(match_max_scan_points))
+
+        yaw_step = max(0.2, float(match_yaw_step_deg))
+        n_yaw = max(0, int(round(float(match_yaw_deg) / yaw_step)))
+        self._yaw_cands_deg = np.arange(-n_yaw, n_yaw + 1, dtype=np.float64) * yaw_step
+        self._yaw_cands_rad = np.deg2rad(self._yaw_cands_deg)
 
         # Precompute candidate (sx, sy) search offsets and quadratic prior distances
         r = self.match_search_cells
@@ -199,9 +212,10 @@ class VoxelGrid2DAccumulator:
             np.nonzero((self._shifts_x[:, 0] == 0) & (self._shifts_y[:, 0] == 0))[0][0]
         )
 
-        # Dynamic map -> odom XY correction (meters)
+        # Dynamic map -> odom SE(2) correction: p_map = R(corr_theta) * p_odom + (corr_x, corr_y)
         self.corr_x: float = 0.0
         self.corr_y: float = 0.0
+        self.corr_theta: float = 0.0
         self.align_updates: int = 0
 
         self.initialized: bool = False
@@ -343,10 +357,30 @@ class VoxelGrid2DAccumulator:
         self._score_dirty = False
         self._score_last_build_frame = self.frame_count
 
-    def _align_xy(self, ox_odom: np.ndarray, oy_odom: np.ndarray) -> Tuple[float, float]:
-        """Estimate incremental XY map->odom correction by matching obstacle points to walls."""
+    def _odom_to_map_xy(self, x_o: np.ndarray, y_o: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        if abs(self.corr_theta) < 1e-7:
+            return x_o + self.corr_x, y_o + self.corr_y
+        c = float(math.cos(self.corr_theta))
+        s = float(math.sin(self.corr_theta))
+        return x_o * c - y_o * s + self.corr_x, x_o * s + y_o * c + self.corr_y
+
+    def _odom_to_map_point(self, x_o: float, y_o: float) -> Tuple[float, float]:
+        if abs(self.corr_theta) < 1e-7:
+            return x_o + self.corr_x, y_o + self.corr_y
+        c = math.cos(self.corr_theta)
+        s = math.sin(self.corr_theta)
+        return x_o * c - y_o * s + self.corr_x, x_o * s + y_o * c + self.corr_y
+
+    def _align_xy(
+        self,
+        ox_odom: np.ndarray,
+        oy_odom: np.ndarray,
+        rx_odom: float = 0.0,
+        ry_odom: float = 0.0,
+    ) -> Tuple[float, float, float]:
+        """Estimate incremental XY (+ optional micro-yaw) map->odom correction."""
         if not self.enable_xy_alignment or not self.initialized:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         # Rebuild likelihood field periodically (every 3 frames or right after grid expansion)
         if self._score_field is None or (
@@ -355,53 +389,101 @@ class VoxelGrid2DAccumulator:
             self._rebuild_score_field()
 
         if self._score_field is None or self._score_wall_count < self.match_min_map_cells:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
-        # Project incoming obstacle points using current correction
-        gx = np.floor((ox_odom + self.corr_x - self.origin_x) * self.inv_res).astype(np.int32)
-        gy = np.floor((oy_odom + self.corr_y - self.origin_y) * self.inv_res).astype(np.int32)
+        rx_m, ry_m = self._odom_to_map_point(rx_odom, ry_odom)
+        ox_m, oy_m = self._odom_to_map_xy(ox_odom, oy_odom)
+
+        gx = np.floor((ox_m - self.origin_x) * self.inv_res).astype(np.int32)
+        gy = np.floor((oy_m - self.origin_y) * self.inv_res).astype(np.int32)
         inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
         if not np.any(inb):
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         flat = gy[inb].astype(np.int64) * self.width + gx[inb].astype(np.int64)
-        uniq = np.unique(flat)
+        uniq, first_idx = np.unique(flat, return_index=True)
         n_pts = int(uniq.size)
         if n_pts < self.match_min_scan_cells:
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
-        # Uniformly cap point count so matching stays < 1 ms on Jetson Orin Nano
         if n_pts > self.match_max_scan_points:
             step = max(1, n_pts // self.match_max_scan_points)
-            uniq = uniq[::step][: self.match_max_scan_points]
+            sel = slice(0, None, step)
+            uniq = uniq[sel][: self.match_max_scan_points]
+            first_idx = first_idx[sel][: self.match_max_scan_points]
             n_pts = int(uniq.size)
 
-        ux = (uniq % self.width).astype(np.int32)
-        uy = (uniq // self.width).astype(np.int32)
+        use_yaw = (
+            self.enable_yaw_alignment
+            and n_pts >= self.match_min_yaw_scan_cells
+            and self._yaw_cands_rad.size > 1
+        )
 
-        tx = ux[None, :] + self._shifts_x  # (K, N)
-        ty = uy[None, :] + self._shifts_y  # (K, N)
-        valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
-        tx_c = np.clip(tx, 0, self.width - 1)
-        ty_c = np.clip(ty, 0, self.height - 1)
+        if not use_yaw:
+            ux = (uniq % self.width).astype(np.int32)
+            uy = (uniq // self.width).astype(np.int32)
+            tx = ux[None, :] + self._shifts_x
+            ty = uy[None, :] + self._shifts_y
+            valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
+            tx_c = np.clip(tx, 0, self.width - 1)
+            ty_c = np.clip(ty, 0, self.height - 1)
+            vals = self._score_field[ty_c, tx_c]
+            raw_scores = np.sum(vals * valid, axis=1, dtype=np.int32).astype(np.float32)
+            penalized = raw_scores - (self.match_prior_weight * float(n_pts)) * self._shifts_sq
+            best_idx = int(np.argmax(penalized))
+            if best_idx == self._zero_shift_idx:
+                return 0.0, 0.0, 0.0
+            best_raw = float(raw_scores[best_idx])
+            zero_pen = float(penalized[self._zero_shift_idx])
+            best_pen = float(penalized[best_idx])
+            best_dyaw = 0.0
+        else:
+            ox_inb = ox_m[inb][first_idx]
+            oy_inb = oy_m[inb][first_idx]
+            px = (ox_inb - rx_m).astype(np.float32)
+            py = (oy_inb - ry_m).astype(np.float32)
+            xy_pen = (self.match_prior_weight * float(n_pts)) * self._shifts_sq
 
-        vals = self._score_field[ty_c, tx_c]
-        raw_scores = np.sum(vals * valid, axis=1, dtype=np.int32).astype(np.float32)
+            best_pen = -1e12
+            best_raw = 0.0
+            best_idx = self._zero_shift_idx
+            best_dyaw = 0.0
+            zero_pen = 0.0
 
-        penalized = raw_scores - (self.match_prior_weight * float(n_pts)) * self._shifts_sq
-        best_idx = int(np.argmax(penalized))
-        if best_idx == self._zero_shift_idx:
-            return 0.0, 0.0
+            for dyaw_rad, dyaw_deg in zip(self._yaw_cands_rad, self._yaw_cands_deg):
+                c = float(math.cos(dyaw_rad))
+                s = float(math.sin(dyaw_rad))
+                rpx = px * c - py * s
+                rpy = px * s + py * c
+                ux = np.floor((rx_m + rpx - self.origin_x) * self.inv_res).astype(np.int32)
+                uy = np.floor((ry_m + rpy - self.origin_y) * self.inv_res).astype(np.int32)
+                tx = ux[None, :] + self._shifts_x
+                ty = uy[None, :] + self._shifts_y
+                valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
+                tx_c = np.clip(tx, 0, self.width - 1)
+                ty_c = np.clip(ty, 0, self.height - 1)
+                vals = self._score_field[ty_c, tx_c]
+                raw_scores = np.sum(vals * valid, axis=1, dtype=np.int32).astype(np.float32)
+                yaw_pen = self.match_yaw_prior_weight * float(n_pts) * float(dyaw_deg * dyaw_deg)
+                penalized = raw_scores - xy_pen - yaw_pen
+                if abs(float(dyaw_deg)) < 1e-6:
+                    zero_pen = float(penalized[self._zero_shift_idx])
+                idx = int(np.argmax(penalized))
+                cand_pen = float(penalized[idx])
+                if cand_pen > best_pen:
+                    best_pen = cand_pen
+                    best_raw = float(raw_scores[idx])
+                    best_idx = idx
+                    best_dyaw = float(dyaw_rad)
 
-        best_raw = float(raw_scores[best_idx])
-        zero_pen = float(penalized[self._zero_shift_idx])
-        best_pen = float(penalized[best_idx])
+            if best_idx == self._zero_shift_idx and abs(best_dyaw) < 1e-7:
+                return 0.0, 0.0, 0.0
 
         # Require strong genuine wall overlap and strict improvement over zero shift
         if best_raw < (self.match_min_overlap * 4.0 * float(n_pts)):
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
         if best_pen <= zero_pen + (self.match_min_gain * float(n_pts)):
-            return 0.0, 0.0
+            return 0.0, 0.0, 0.0
 
         sx = int(self._shifts_x[best_idx, 0])
         sy = int(self._shifts_y[best_idx, 0])
@@ -410,10 +492,19 @@ class VoxelGrid2DAccumulator:
 
         dx_m = float(sx) * self.resolution
         dy_m = float(sy) * self.resolution
-        self.corr_x += dx_m
-        self.corr_y += dy_m
+        new_theta = math.atan2(
+            math.sin(self.corr_theta + best_dyaw),
+            math.cos(self.corr_theta + best_dyaw),
+        )
+        new_rxm = rx_m + dx_m
+        new_rym = ry_m + dy_m
+        cn = math.cos(new_theta)
+        sn = math.sin(new_theta)
+        self.corr_x = new_rxm - (rx_odom * cn - ry_odom * sn)
+        self.corr_y = new_rym - (rx_odom * sn + ry_odom * cn)
+        self.corr_theta = new_theta
         self.align_updates += 1
-        return dx_m, dy_m
+        return dx_m, dy_m, best_dyaw
 
     def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
         """Mark unseen cells under the robot footprint as free without erasing nearby walls."""
@@ -507,20 +598,18 @@ class VoxelGrid2DAccumulator:
             & (dist_sq <= self.max_free_range_sq)
         )
 
-        # 1. Run XY scan-to-map alignment BEFORE fusing this frame into the grid
+        # 1. Run XY (+ micro-yaw) scan-to-map alignment BEFORE fusing this frame into the grid
         if allow_alignment and np.any(occ_mask):
-            self._align_xy(x[occ_mask], y[occ_mask])
+            self._align_xy(x[occ_mask], y[occ_mask], robot_x, robot_y)
 
-        rx_map = robot_x + self.corr_x
-        ry_map = robot_y + self.corr_y
+        rx_map, ry_map = self._odom_to_map_point(robot_x, robot_y)
 
         any_mask = occ_mask | free_mask
         if not np.any(any_mask):
             self.mark_robot_footprint(rx_map, ry_map)
             return 0, 0
 
-        used_x = x[any_mask] + self.corr_x
-        used_y = y[any_mask] + self.corr_y
+        used_x, used_y = self._odom_to_map_xy(x[any_mask], y[any_mask])
         self._ensure_bounds(
             min(float(used_x.min()), rx_map - self.robot_clear_radius),
             max(float(used_x.max()), rx_map + self.robot_clear_radius),
@@ -537,8 +626,7 @@ class VoxelGrid2DAccumulator:
 
         # 2. Integrate obstacle evidence (+L_occ per unique cell hit this frame)
         if np.any(occ_mask):
-            ox_map = x[occ_mask] + self.corr_x
-            oy_map = y[occ_mask] + self.corr_y
+            ox_map, oy_map = self._odom_to_map_xy(x[occ_mask], y[occ_mask])
             gx = np.floor((ox_map - self.origin_x) * self.inv_res).astype(np.int64)
             gy = np.floor((oy_map - self.origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
@@ -555,8 +643,7 @@ class VoxelGrid2DAccumulator:
 
         # 3. Integrate direct 3D ground evidence (-L_free, clears ghost/smeared cells)
         if np.any(free_mask):
-            fx_map = x[free_mask] + self.corr_x
-            fy_map = y[free_mask] + self.corr_y
+            fx_map, fy_map = self._odom_to_map_xy(x[free_mask], y[free_mask])
             gx = np.floor((fx_map - self.origin_x) * self.inv_res).astype(np.int64)
             gy = np.floor((fy_map - self.origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
@@ -765,8 +852,12 @@ if _ROS_AVAILABLE:
             self.declare_parameter('free_erode_min_range', 0.85)
 
             self.declare_parameter('enable_xy_alignment', True)
+            self.declare_parameter('enable_yaw_alignment', True)
             self.declare_parameter('match_search_cells', 5)
+            self.declare_parameter('match_yaw_deg', 0.8)
+            self.declare_parameter('match_yaw_step_deg', 0.4)
             self.declare_parameter('match_prior_weight', 0.08)
+            self.declare_parameter('match_yaw_prior_weight', 0.25)
             self.declare_parameter('match_min_overlap', 0.25)
             self.declare_parameter('match_min_gain', 0.15)
             self.declare_parameter('match_max_step_cells', 4)
@@ -829,8 +920,12 @@ if _ROS_AVAILABLE:
                 lock_confirmed_walls=bool(self.get_parameter('lock_confirmed_walls').value),
                 free_erode_min_range=float(self.get_parameter('free_erode_min_range').value),
                 enable_xy_alignment=bool(self.get_parameter('enable_xy_alignment').value),
+                enable_yaw_alignment=bool(self.get_parameter('enable_yaw_alignment').value),
                 match_search_cells=int(self.get_parameter('match_search_cells').value),
+                match_yaw_deg=float(self.get_parameter('match_yaw_deg').value),
+                match_yaw_step_deg=float(self.get_parameter('match_yaw_step_deg').value),
                 match_prior_weight=float(self.get_parameter('match_prior_weight').value),
+                match_yaw_prior_weight=float(self.get_parameter('match_yaw_prior_weight').value),
                 match_min_overlap=float(self.get_parameter('match_min_overlap').value),
                 match_min_gain=float(self.get_parameter('match_min_gain').value),
                 match_max_step_cells=int(self.get_parameter('match_max_step_cells').value),
@@ -901,7 +996,7 @@ if _ROS_AVAILABLE:
                 )
             )
 
-        def _broadcast_map_odom_tf(self, cx: float, cy: float) -> None:
+        def _broadcast_map_odom_tf(self, cx: float, cy: float, ctheta: float = 0.0) -> None:
             if self._tf_broadcaster is None:
                 return
             now = self.get_clock().now()
@@ -916,14 +1011,16 @@ if _ROS_AVAILABLE:
             tf_msg.transform.translation.x = float(cx)
             tf_msg.transform.translation.y = float(cy)
             tf_msg.transform.translation.z = 0.0
-            tf_msg.transform.rotation.w = 1.0
+            tf_msg.transform.rotation.z = math.sin(0.5 * float(ctheta))
+            tf_msg.transform.rotation.w = math.cos(0.5 * float(ctheta))
             self._tf_broadcaster.sendTransform(tf_msg)
 
         def _on_tf_timer(self) -> None:
             with self._lock:
                 cx = self.acc.corr_x
                 cy = self.acc.corr_y
-            self._broadcast_map_odom_tf(cx, cy)
+                ctheta = self.acc.corr_theta
+            self._broadcast_map_odom_tf(cx, cy, ctheta)
 
         def _on_pose(self, msg: PoseStamped) -> None:
             p = msg.pose.position
@@ -983,14 +1080,22 @@ if _ROS_AVAILABLE:
             x, y, z = xyz
 
             with self._lock:
-                prev_cx, prev_cy = self.acc.corr_x, self.acc.corr_y
+                prev_cx, prev_cy, prev_ct = (
+                    self.acc.corr_x,
+                    self.acc.corr_y,
+                    self.acc.corr_theta,
+                )
                 self.acc.integrate_points(
                     x, y, z, rx, ry, rz, allow_alignment=True
                 )
-                new_cx, new_cy = self.acc.corr_x, self.acc.corr_y
+                new_cx, new_cy, new_ct = (
+                    self.acc.corr_x,
+                    self.acc.corr_y,
+                    self.acc.corr_theta,
+                )
 
-            if new_cx != prev_cx or new_cy != prev_cy:
-                self._broadcast_map_odom_tf(new_cx, new_cy)
+            if new_cx != prev_cx or new_cy != prev_cy or new_ct != prev_ct:
+                self._broadcast_map_odom_tf(new_cx, new_cy, new_ct)
 
         def _on_publish_timer(self) -> None:
             t0 = time.monotonic()
@@ -1000,7 +1105,7 @@ if _ROS_AVAILABLE:
                 built = self.acc.build_occupancy_grid()
                 self.acc.dirty = False
                 frames = self.acc.frame_count
-                cx, cy = self.acc.corr_x, self.acc.corr_y
+                cx, cy, ct = self.acc.corr_x, self.acc.corr_y, self.acc.corr_theta
                 align_n = self.acc.align_updates
 
             if built is None:
@@ -1039,8 +1144,19 @@ if _ROS_AVAILABLE:
                 occ_cells = int(np.count_nonzero(grid == 100))
                 self.get_logger().info(
                     'Published /map %dx%d (free=%.1f m^2, occ=%d cells, frames=%d, '
-                    'odom_corr=(%.2f,%.2f) [%d], build=%.1f ms)'
-                    % (width, height, free_m2, occ_cells, frames, cx, cy, align_n, elapsed_ms)
+                    'odom_corr=(%.2f,%.2f,%.1fdeg) [%d], build=%.1f ms)'
+                    % (
+                        width,
+                        height,
+                        free_m2,
+                        occ_cells,
+                        frames,
+                        cx,
+                        cy,
+                        math.degrees(ct),
+                        align_n,
+                        elapsed_ms,
+                    )
                 )
 
 
