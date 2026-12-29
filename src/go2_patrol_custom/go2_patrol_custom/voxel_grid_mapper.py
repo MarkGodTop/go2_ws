@@ -146,10 +146,10 @@ def analyze_wall_observability(
 
     dx_mat = wx[:, None] - wx[None, :]
     dy_mat = wy[:, None] - wy[None, :]
-    nb = (dx_mat * dx_mat + dy_mat * dy_mat) <= (0.45 * 0.45)
+    nb = (dx_mat * dx_mat + dy_mat * dy_mat) <= (0.50 * 0.50)
     counts = np.sum(nb, axis=1)
-    valid_patch = counts >= 4
-    if int(np.count_nonzero(valid_patch)) < 10:
+    valid_patch = counts >= 3
+    if int(np.count_nonzero(valid_patch)) < 6:
         return 0, 0.0, 0.0, 0.0
 
     dx_v = dx_mat[valid_patch]
@@ -171,9 +171,11 @@ def analyze_wall_observability(
     lam1 = 0.5 * (tr + rad)
     lam2 = np.maximum(0.0, 0.5 * (tr - rad))
 
-    linear = (lam1 >= 0.0025) & (lam1 >= 6.0 * np.maximum(lam2, 1e-6))
+    # Realistic 3D LiDAR walls can be 10-20 cm thick; 2.5:1 eigenvalue ratio cleanly
+    # separates continuous walls from isotropic clutter blobs without rejecting thick walls.
+    linear = (lam1 >= 0.0020) & (lam1 >= 2.5 * np.maximum(lam2, 1e-6))
     n_lin = int(np.count_nonzero(linear))
-    if n_lin < 10:
+    if n_lin < 6:
         return n_lin, 0.0, 0.0, 0.0
 
     theta_n = 0.5 * np.arctan2(2.0 * cxy[linear], diff[linear]) + (0.5 * math.pi)
@@ -321,27 +323,27 @@ class VoxelGrid2DAccumulator:
         log_odds_min: int = -60,
         log_odds_max: int = 120,
         occ_threshold: int = 70,
-        strong_occ_threshold: int = 105,
+        strong_occ_threshold: int = 115,
         free_threshold: int = -20,
         min_occ_neighbors: int = 2,
         close_wall_gaps: bool = True,
         free_fill_iters: int = 2,
-        crop_padding_cells: int = 80,
+        crop_padding_cells: int = 60,
         track_robot_z: bool = False,
         lock_confirmed_walls: bool = True,
         free_erode_min_range: float = 0.85,
         enable_xy_alignment: bool = True,
         normal_only_alignment: bool = True,
         enable_loop_closure: bool = True,
-        keyframe_dist_m: float = 0.30,
+        keyframe_dist_m: float = 0.25,
         keyframe_yaw_deg: float = 8.0,
-        local_submap_keyframes: int = 32,
+        local_submap_keyframes: int = 36,
         max_keyframes: int = 800,
         loop_min_travel_m: float = 12.0,
         loop_trigger_radius_m: float = 6.0,
         loop_coarse_xy_m: float = 3.00,
         loop_coarse_yaw_deg: float = 22.0,
-        loop_min_score: float = 53.0,
+        loop_min_score: float = 40.0,
         # Kept for backward parameter compatibility
         max_xy_corr_m: float = 50.0,
         enable_yaw_alignment: bool = True,
@@ -436,6 +438,7 @@ class VoxelGrid2DAccumulator:
         self.align_updates: int = 0
         self.loop_closures: int = 0
         self.last_loop_info: str = ''
+        self.last_loop_diag: str = ''
 
         # Global grid state
         self.initialized: bool = False
@@ -778,10 +781,14 @@ class VoxelGrid2DAccumulator:
                 lo, seen, ox0, oy0, kf.x, kf.y, ox, oy, fx, fy, l_occ_kf, l_free_kf
             )
 
-        occ = lo >= self.occ_threshold
-        if self.min_occ_neighbors > 0:
+        eff_occ_thresh = (
+            min(self.occ_threshold, l_occ_kf) if len(kfs) <= 2 else self.occ_threshold
+        )
+        eff_min_nb = 1 if len(kfs) <= 2 else self.min_occ_neighbors
+        occ = lo >= eff_occ_thresh
+        if eff_min_nb > 0:
             nb = _neighbor_sum_3x3(occ)
-            walls = (occ & (nb >= self.min_occ_neighbors)) | (
+            walls = (occ & (nb >= eff_min_nb)) | (
                 lo >= self.strong_occ_threshold
             )
         else:
@@ -797,15 +804,16 @@ class VoxelGrid2DAccumulator:
             return
         walls, seen, _, ox0, oy0 = built
         self._local_wall_count = int(np.count_nonzero(walls))
-        if self._local_wall_count < self.match_min_map_cells:
+        min_walls = 12 if len(recent) <= 2 else self.match_min_map_cells
+        if self._local_wall_count < min_walls:
             self._local_field = None
             return
         self._local_field = build_wall_gaussian_field(
             walls,
             seen,
             resolution=self.resolution,
-            sigma_m=0.08,
-            max_dist_m=0.40,
+            sigma_m=0.10,
+            max_dist_m=0.45,
             unseen_score=22.0,
         )
         self._local_origin_x = ox0
@@ -840,7 +848,7 @@ class VoxelGrid2DAccumulator:
         if (
             not self.enable_xy_alignment
             or self._local_field is None
-            or self._local_wall_count < self.match_min_map_cells
+            or self._local_wall_count < 12
             or occ_bx.size < self.match_min_scan_cells
         ):
             return 0.0, 0.0, 0.0
@@ -871,7 +879,7 @@ class VoxelGrid2DAccumulator:
             else np.array([0.0], dtype=np.float64)
         )
 
-        xy_pen = 80.0 * self._shifts_m_sq
+        xy_pen = 35.0 * self._shifts_m_sq
         best_pen = -1e9
         best_idx = self._zero_shift_idx
         best_dyaw = 0.0
@@ -898,7 +906,7 @@ class VoxelGrid2DAccumulator:
             vals = np.where(valid, field[ty_c, tx_c], np.float32(22.0))
             mean_scores = np.sum(vals, axis=1, dtype=np.float32) * inv_n
 
-            penalized = mean_scores - xy_pen - (1.0 * float(dyaw_deg * dyaw_deg))
+            penalized = mean_scores - xy_pen - (0.8 * float(dyaw_deg * dyaw_deg))
             if abs(float(dyaw_deg)) < 1e-6:
                 zero_pen = float(penalized[self._zero_shift_idx])
 
@@ -919,12 +927,12 @@ class VoxelGrid2DAccumulator:
         ) or best_vals_row is None:
             return 0.0, 0.0, 0.0
 
-        if best_pen <= zero_pen + 0.8:
+        if best_pen <= zero_pen + 0.4:
             return 0.0, 0.0, 0.0
 
-        matched_mask = best_valid_row & (best_vals_row >= 55.0)
+        matched_mask = best_valid_row & (best_vals_row >= 45.0)
         wall_hits = int(np.count_nonzero(matched_mask))
-        if wall_hits < max(self.match_min_scan_cells, int(0.22 * n_pts)):
+        if wall_hits < max(12, int(0.18 * n_pts)):
             return 0.0, 0.0, 0.0
 
         raw_dx = float(self._shifts_dx_m[best_idx])
@@ -934,26 +942,30 @@ class VoxelGrid2DAccumulator:
             best_wx[matched_mask], best_wy[matched_mask]
         )
         if self.normal_only_alignment:
-            if mu1 < 10.0:
-                dx_m, dy_m = 0.0, 0.0
-            else:
+            if mu1 >= 6.0:
                 e1x, e1y = math.cos(alpha1), math.sin(alpha1)
                 e2x, e2y = -e1y, e1x
                 p1 = raw_dx * e1x + raw_dy * e1y
                 p2 = raw_dx * e2x + raw_dy * e2y
-                if mu2 < 10.0 or mu2 < 0.18 * mu1:
+                if mu2 < 6.0 or mu2 < 0.12 * mu1:
                     p2 = 0.0
-                dx_m = p1 * e1x + p2 * e2x
-                dy_m = p1 * e1y + p2 * e2y
+                dx_m = 0.70 * (p1 * e1x + p2 * e2x)
+                dy_m = 0.70 * (p1 * e1y + p2 * e2y)
+            else:
+                # Curved wall or dense structured clutter without long flat planes:
+                # apply gentle isotropic tracking so walls never smear.
+                dx_m = 0.30 * raw_dx
+                dy_m = 0.30 * raw_dy
         else:
-            dx_m, dy_m = raw_dx, raw_dy
+            dx_m = 0.70 * raw_dx
+            dy_m = 0.70 * raw_dy
 
-        # Suppress yaw correction in unstructured clutter lacking linear walls
-        dyaw = best_dyaw if n_lin >= 20 else 0.0
+        # Allow yaw update when linear wall features are present
+        dyaw = best_dyaw if n_lin >= 12 else 0.0
 
-        apply_dx = max(-0.07, min(0.07, 0.50 * dx_m))
-        apply_dy = max(-0.07, min(0.07, 0.50 * dy_m))
-        apply_dyaw = max(-math.radians(1.0), min(math.radians(1.0), 0.45 * dyaw))
+        apply_dx = max(-0.10, min(0.10, dx_m))
+        apply_dy = max(-0.10, min(0.10, dy_m))
+        apply_dyaw = max(-math.radians(1.2), min(math.radians(1.2), 0.50 * dyaw))
 
         if math.hypot(apply_dx, apply_dy) < 0.004 and abs(apply_dyaw) < 1e-4:
             return 0.0, 0.0, 0.0
@@ -1035,7 +1047,7 @@ class VoxelGrid2DAccumulator:
                 best_yaw = wrap_angle(th)
                 best_wx = wx + float(dx_vec[idx])
                 best_wy = wy + float(dy_vec[idx])
-                best_mask = valid[idx] & (vals[idx] >= 55.0)
+                best_mask = valid[idx] & (vals[idx] >= 45.0)
 
         return best_x, best_y, best_yaw, best_raw, best_wx[best_mask], best_wy[best_mask]
 
@@ -1153,9 +1165,9 @@ class VoxelGrid2DAccumulator:
             ref_walls,
             ref_seen,
             resolution=self.resolution,
-            sigma_m=0.09,
-            max_dist_m=0.50,
-            unseen_score=15.0,
+            sigma_m=0.11,
+            max_dist_m=0.55,
+            unseen_score=18.0,
         )
         opt_x, opt_y, opt_yaw, fine_score, m_wx, m_wy = self._search_field_se2(
             q_bx_fine,
@@ -1175,13 +1187,21 @@ class VoxelGrid2DAccumulator:
             prior_yaw_deg=0.15,
         )
 
-        if fine_score < self.loop_min_score:
-            return False
-
-        # Require full 2D corner / multi-orientation wall observability so parallel
-        # featureless corridors never false-lock at an ambiguous longitudinal offset.
+        n_hits = int(m_wx.size)
+        hit_ratio = float(n_hits) / float(max(1, q_bx_fine.size))
         _, mu1, mu2, _ = analyze_wall_observability(m_wx, m_wy)
-        if mu1 < 16.0 or mu2 < 8.0 or mu2 < 0.12 * mu1:
+        if (
+            fine_score < self.loop_min_score
+            or n_hits < 30
+            or hit_ratio < 0.28
+            or mu1 < 10.0
+            or mu2 < 4.0
+            or mu2 < 0.08 * mu1
+        ):
+            self.last_loop_diag = (
+                'Loop cand kf %d->%d rejected: score=%.1f hits=%d (%.0f%%) mu=(%.1f,%.1f)'
+                % (k_idx, best_j, fine_score, n_hits, hit_ratio * 100.0, mu1, mu2)
+            )
             return False
 
         shift_xy = math.hypot(opt_x - cur_kf.x, opt_y - cur_kf.y)
@@ -1510,7 +1530,7 @@ if _ROS_AVAILABLE:
             self.declare_parameter('initial_size_m', 32.0)
             self.declare_parameter('expand_step_m', 12.0)
             self.declare_parameter('max_grid_cells', 4000)
-            self.declare_parameter('crop_padding_cells', 80)
+            self.declare_parameter('crop_padding_cells', 60)
 
             self.declare_parameter('obstacle_min_z', 0.18)
             self.declare_parameter('obstacle_max_z', 1.35)
@@ -1527,7 +1547,7 @@ if _ROS_AVAILABLE:
             self.declare_parameter('log_odds_min', -60)
             self.declare_parameter('log_odds_max', 120)
             self.declare_parameter('occ_threshold', 70)
-            self.declare_parameter('strong_occ_threshold', 105)
+            self.declare_parameter('strong_occ_threshold', 115)
             self.declare_parameter('free_threshold', -20)
             self.declare_parameter('min_occ_neighbors', 2)
             self.declare_parameter('close_wall_gaps', True)
@@ -1540,15 +1560,15 @@ if _ROS_AVAILABLE:
             self.declare_parameter('normal_only_alignment', True)
             self.declare_parameter('enable_yaw_alignment', True)
             self.declare_parameter('enable_loop_closure', True)
-            self.declare_parameter('keyframe_dist_m', 0.30)
+            self.declare_parameter('keyframe_dist_m', 0.25)
             self.declare_parameter('keyframe_yaw_deg', 8.0)
-            self.declare_parameter('local_submap_keyframes', 32)
+            self.declare_parameter('local_submap_keyframes', 36)
             self.declare_parameter('max_keyframes', 800)
             self.declare_parameter('loop_min_travel_m', 12.0)
             self.declare_parameter('loop_trigger_radius_m', 6.0)
             self.declare_parameter('loop_coarse_xy_m', 3.00)
             self.declare_parameter('loop_coarse_yaw_deg', 22.0)
-            self.declare_parameter('loop_min_score', 53.0)
+            self.declare_parameter('loop_min_score', 40.0)
 
             self.declare_parameter('match_search_cells', 5)
             self.declare_parameter('match_yaw_deg', 1.5)
@@ -1651,6 +1671,7 @@ if _ROS_AVAILABLE:
             self._stationary_frames: int = 0
             self._pose_warn_mono: float = 0.0
             self._last_log_mono: float = 0.0
+            self._last_loop_diag_mono: float = 0.0
 
             self._tf_broadcaster = None
             if self.publish_tf and self.map_frame != self.odom_frame:
@@ -1774,6 +1795,7 @@ if _ROS_AVAILABLE:
             x, y, z = xyz
 
             loop_log = ''
+            loop_diag = ''
             with self._lock:
                 prev_cx, prev_cy, prev_ct = (
                     self.acc.corr_x,
@@ -1781,6 +1803,7 @@ if _ROS_AVAILABLE:
                     self.acc.corr_theta,
                 )
                 prev_loops = self.acc.loop_closures
+                self.acc.last_loop_diag = ''
                 self.acc.integrate_points(
                     x, y, z, rx, ry, rz, ryaw, allow_alignment=True
                 )
@@ -1791,9 +1814,16 @@ if _ROS_AVAILABLE:
                 )
                 if self.acc.loop_closures > prev_loops:
                     loop_log = self.acc.last_loop_info
+                elif self.acc.last_loop_diag:
+                    loop_diag = self.acc.last_loop_diag
 
             if loop_log:
                 self.get_logger().info(loop_log)
+            elif loop_diag:
+                now_m = time.monotonic()
+                if now_m - self._last_loop_diag_mono >= 5.0:
+                    self._last_loop_diag_mono = now_m
+                    self.get_logger().info(loop_diag)
 
             if new_cx != prev_cx or new_cy != prev_cy or new_ct != prev_ct:
                 self._broadcast_map_odom_tf(new_cx, new_cy, new_ct)
@@ -1808,6 +1838,7 @@ if _ROS_AVAILABLE:
                 frames = self.acc.frame_count
                 kfs = len(self.acc.keyframes)
                 loops = self.acc.loop_closures
+                align_n = self.acc.align_updates
                 cx, cy, ct = self.acc.corr_x, self.acc.corr_y, self.acc.corr_theta
 
             if built is None:
@@ -1846,7 +1877,7 @@ if _ROS_AVAILABLE:
                 occ_cells = int(np.count_nonzero(grid == 100))
                 self.get_logger().info(
                     'Published /map %dx%d (free=%.1f m^2, occ=%d cells, frames=%d, '
-                    'kfs=%d, loops=%d, slam_corr=(%.2f,%.2f,%.1fdeg), build=%.1f ms)'
+                    'kfs=%d, align=%d, loops=%d, slam_corr=(%.2f,%.2f,%.1fdeg), build=%.1f ms)'
                     % (
                         width,
                         height,
@@ -1854,6 +1885,7 @@ if _ROS_AVAILABLE:
                         occ_cells,
                         frames,
                         kfs,
+                        align_n,
                         loops,
                         cx,
                         cy,
