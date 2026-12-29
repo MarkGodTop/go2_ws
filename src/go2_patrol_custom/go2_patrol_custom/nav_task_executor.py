@@ -955,7 +955,7 @@ class NavTaskExecutor(Node):
                     self.patrol_lap += 1
                 next_wp = self.patrol_waypoints[self.patrol_index]
                 self.get_logger().warn(
-                    'Patrol leg %s (%s) failed (%s%s); skipping to next waypoint %s (%d/%d consecutive failures).'
+                    'Patrol leg %s (%s) failed (%s%s); skipping to next waypoint %s after 0.6s settle (%d/%d consecutive failures).'
                     % (
                         task_id,
                         wp_name,
@@ -966,7 +966,20 @@ class NavTaskExecutor(Node):
                         self.patrol_max_consecutive_failures,
                     )
                 )
-                self._dispatch_current_patrol_leg()
+                # Let bt_navigator finish canceling the old goal before dispatching the next leg
+                self.phase = 'DWELLING'
+                self.active_task_id = task_id
+                self.active_waypoint_name = wp_name
+                self.task_start_mono = time.monotonic()
+                self.dwell_until_mono = self.task_start_mono + 0.6
+                self._publish_status(
+                    task_id=task_id,
+                    waypoint_name=wp_name,
+                    state='RUNNING',
+                    reason='PATROL_SKIP_SETTLE',
+                    distance_remaining=0.0,
+                    elapsed_sec=elapsed,
+                )
                 return
 
         self._clear_patrol()

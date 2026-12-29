@@ -59,15 +59,15 @@ controller_server:
       max_vel_x: 0.40
       max_vel_y: 0.0
       max_vel_theta: 0.70
-      min_speed_xy: 0.12
+      min_speed_xy: 0.0
       max_speed_xy: 0.40
-      min_speed_theta: 0.18
-      acc_lim_x: 0.8
+      min_speed_theta: 0.0
+      acc_lim_x: 1.6
       acc_lim_y: 0.0
-      acc_lim_theta: 1.4
-      decel_lim_x: -1.4
+      acc_lim_theta: 2.6
+      decel_lim_x: -2.0
       decel_lim_y: 0.0
-      decel_lim_theta: -1.6
+      decel_lim_theta: -2.6
       vx_samples: 18
       vy_samples: 1
       vtheta_samples: 25
