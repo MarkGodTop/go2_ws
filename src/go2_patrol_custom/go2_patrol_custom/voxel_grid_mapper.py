@@ -1,33 +1,34 @@
 #!/usr/bin/env python3
-"""3D pointcloud-to-2D occupancy grid mapper for Unitree Go2 EDU (4D LiDAR L2).
+"""3D LiDAR Keyframe Submap + SE(2) Pose-Graph Loop-Closure Mapper for Unitree Go2 EDU.
 
-Directly accumulates deskewed 3D LiDAR point clouds (/utlidar/cloud_deskewed in
-the odom frame) into a probabilistic Log-Odds 2D occupancy grid with lightweight
-XY correlative scan-to-map alignment.
+Consumes Unitree 4D LiDAR L2 deskewed 3D point clouds (/utlidar/cloud_deskewed)
+and 6-DOF LIO poses (/utlidar/robot_pose) directly in the gravity-aligned odom
+frame, producing a clean, closed-loop 2D /map (nav_msgs/OccupancyGrid) and
+smooth map -> odom TF for Nav2 and Web click-to-map.
 
-Key features:
-1. Lightweight 2D XY correlative scan-to-map alignment dynamically corrects
-   longitudinal odometry scale/drift in Go2's /utlidar/robot_pose by updating
-   map -> odom TF, keeping walls razor-sharp instead of smearing toward the
-   robot as it approaches a wall.
-2. Probabilistic Log-Odds grid updates: 3D obstacle points reinforce occupied
-   cells while direct 3D ground hits clear transient/ghost obstacles, so
-   empty areas never stay permanently trapped as thick black blocks.
-3. Direct 3D ground hits + pure-NumPy despeckling & hole filling carve wide,
-   smooth white drivable space without radial ray-gap stripes or floating
-   white islands in the unknown exterior.
-4. Broadcasts dynamic map -> odom TF at 20 Hz and publishes TRANSIENT_LOCAL
-   /map OccupancyGrid snapshots compatible with Nav2, Web Monitor, and
-   map_saver_cli.
+Architecture (v3.0):
+1. 3D Z-Slice Filtering: separates vertical obstacle structures [0.18, 1.35] m
+   from true ground hits [-0.25, 0.03] m with a 15 cm baseboard deadband and
+   rear-occlusion wall locking (prevents wall erasure when turning near walls).
+2. Local Sliding-Window Submap Frontend (zero wall smearing & zero corridor slide):
+   matches each incoming scan in full SE(2) (XY + fine yaw) against a continuous
+   Gaussian likelihood field built from ONLY the most recent ~32 keyframes, with
+   unseen-neutral scoring and 2D linear wall-normal PCA observability projection.
+3. SE(2) Pose-Graph Loop-Closure Backend (straightens large 400+ m^2 loops):
+   records compact body-frame keyframes every ~0.30 m / 8 deg, detects revisited
+   areas via 2-stage coarse-to-fine pyramid submap registration (+-2.7 m, +-20 deg)
+   gated by 2D corner observability, solves motion-weighted SE(2) Gauss-Newton
+   pose-graph optimization, and re-rasterizes the global grid cleanly in ~20 ms.
 """
 
 from __future__ import annotations
 
 from array import array
+from dataclasses import dataclass
 import math
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -51,59 +52,255 @@ except ImportError:  # pragma: no cover - allow pure-Python unit tests off-robot
     _ROS_AVAILABLE = False
 
 
-# ---------------------------------------------------------------------------
-# Pure-NumPy core (ROS-independent, unit-testable on any host)
-# ---------------------------------------------------------------------------
+def wrap_angle(angle: float) -> float:
+    return math.atan2(math.sin(angle), math.cos(angle))
+
 
 def _neighbor_sum_3x3(mask: np.ndarray) -> np.ndarray:
-    """Count 8-connected True neighbors for every cell using pure NumPy."""
-    h, w = mask.shape
-    if h < 3 or w < 3:
-        return np.zeros((h, w), dtype=np.uint8)
-    m = mask.astype(np.uint8)
-    nb = np.zeros((h, w), dtype=np.uint8)
-    nb[1:-1, 1:-1] = (
-        m[0:-2, 0:-2] + m[0:-2, 1:-1] + m[0:-2, 2:]
-        + m[1:-1, 0:-2] + m[1:-1, 2:]
-        + m[2:, 0:-2] + m[2:, 1:-1] + m[2:, 2:]
+    """Count 8-connected True neighbors for every cell in a 2D boolean array."""
+    p = np.pad(mask.astype(np.uint8), 1, mode='constant', constant_values=0)
+    return (
+        p[:-2, :-2]
+        + p[:-2, 1:-1]
+        + p[:-2, 2:]
+        + p[1:-1, :-2]
+        + p[1:-1, 2:]
+        + p[2:, :-2]
+        + p[2:, 1:-1]
+        + p[2:, 2:]
     )
-    return nb
 
 
 def _dilate_3x3_bool(mask: np.ndarray) -> np.ndarray:
-    """3x3 binary dilation using pure NumPy."""
-    h, w = mask.shape
-    if h < 3 or w < 3:
-        return mask.copy()
-    out = mask.copy()
-    out[1:-1, 1:-1] = (
-        mask[0:-2, 0:-2] | mask[0:-2, 1:-1] | mask[0:-2, 2:]
-        | mask[1:-1, 0:-2] | mask[1:-1, 1:-1] | mask[1:-1, 2:]
-        | mask[2:, 0:-2] | mask[2:, 1:-1] | mask[2:, 2:]
-    )
-    return out
+    """Single-step 8-connected binary dilation."""
+    return mask | (_neighbor_sum_3x3(mask) > 0)
 
 
 def _opposite_pair_bridge(mask: np.ndarray) -> np.ndarray:
-    """Return True where a cell sits directly between two opposite occupied cells.
+    """Bridge 1-cell hairline gaps inside continuous walls."""
+    p = np.pad(mask, 1, mode='constant', constant_values=False)
+    horiz = p[1:-1, :-2] & p[1:-1, 2:]
+    vert = p[:-2, 1:-1] & p[2:, 1:-1]
+    diag1 = p[:-2, :-2] & p[2:, 2:]
+    diag2 = p[:-2, 2:] & p[2:, :-2]
+    return horiz | vert | diag1 | diag2
 
-    Bridges 1-pixel (5 cm) hairline pinholes in walls without dilating wall
-    edges outward or closing real doorways.
+
+def build_wall_gaussian_field(
+    walls: np.ndarray,
+    seen: Optional[np.ndarray],
+    resolution: float,
+    sigma_m: float = 0.08,
+    max_dist_m: float = 0.40,
+    unseen_score: float = 22.0,
+) -> np.ndarray:
+    """Build a 0..100 float32 Gaussian wall field with neutral score on unseen cells."""
+    if not np.any(walls):
+        base = float(unseen_score) if seen is None else 0.0
+        return np.full(walls.shape, base, dtype=np.float32)
+
+    max_steps = max(1, int(math.ceil(max_dist_m / max(resolution, 1e-4))))
+    dist = np.where(walls, 0.0, float(max_dist_m)).astype(np.float32)
+    r = float(resolution)
+    rd = float(resolution) * 1.41421356
+
+    for _ in range(max_steps):
+        d = dist
+        d_new = d.copy()
+        d_new[1:, :] = np.minimum(d_new[1:, :], d[:-1, :] + r)
+        d_new[:-1, :] = np.minimum(d_new[:-1, :], d[1:, :] + r)
+        d_new[:, 1:] = np.minimum(d_new[:, 1:], d[:, :-1] + r)
+        d_new[:, :-1] = np.minimum(d_new[:, :-1], d[:, 1:] + r)
+        d_new[1:, 1:] = np.minimum(d_new[1:, 1:], d[:-1, :-1] + rd)
+        d_new[1:, :-1] = np.minimum(d_new[1:, :-1], d[:-1, 1:] + rd)
+        d_new[:-1, 1:] = np.minimum(d_new[:-1, 1:], d[1:, :-1] + rd)
+        d_new[:-1, :-1] = np.minimum(d_new[:-1, :-1], d[1:, 1:] + rd)
+        if np.array_equal(d_new, dist):
+            break
+        dist = d_new
+
+    inv_two_sig2 = 0.5 / max(sigma_m * sigma_m, 1e-5)
+    field = (100.0 * np.exp(-inv_two_sig2 * (dist * dist))).astype(np.float32)
+    field[dist >= max_dist_m - 1e-5] = 0.0
+    if seen is not None and unseen_score > 0.0:
+        unseen_far = (seen == 0) & (field < unseen_score)
+        field[unseen_far] = float(unseen_score)
+    return field
+
+
+def analyze_wall_observability(
+    wx: np.ndarray, wy: np.ndarray
+) -> Tuple[int, float, float, float]:
+    """Perform 0.45 m local linear PCA on matched wall points.
+
+    Returns (n_linear_pts, mu1, mu2, major_normal_angle_rad).
+    Filters out round clutter/pillars so only true linear walls contribute.
     """
-    h, w = mask.shape
-    out = np.zeros((h, w), dtype=bool)
-    if h < 3 or w < 3:
-        return out
-    horiz = mask[1:-1, 0:-2] & mask[1:-1, 2:]
-    vert = mask[0:-2, 1:-1] & mask[2:, 1:-1]
-    diag1 = mask[0:-2, 0:-2] & mask[2:, 2:]
-    diag2 = mask[0:-2, 2:] & mask[2:, 0:-2]
-    out[1:-1, 1:-1] = horiz | vert | diag1 | diag2
-    return out
+    n = int(wx.size)
+    if n < 12:
+        return 0, 0.0, 0.0, 0.0
+    if n > 300:
+        step = max(1, n // 300)
+        wx = wx[::step][:300]
+        wy = wy[::step][:300]
+
+    dx_mat = wx[:, None] - wx[None, :]
+    dy_mat = wy[:, None] - wy[None, :]
+    nb = (dx_mat * dx_mat + dy_mat * dy_mat) <= (0.45 * 0.45)
+    counts = np.sum(nb, axis=1)
+    valid_patch = counts >= 4
+    if int(np.count_nonzero(valid_patch)) < 10:
+        return 0, 0.0, 0.0, 0.0
+
+    dx_v = dx_mat[valid_patch]
+    dy_v = dy_mat[valid_patch]
+    nb_v = nb[valid_patch]
+    inv_cnt = 1.0 / counts[valid_patch].astype(np.float32)
+
+    mx = np.sum(dx_v * nb_v, axis=1) * inv_cnt
+    my = np.sum(dy_v * nb_v, axis=1) * inv_cnt
+    cx = (dx_v - mx[:, None]) * nb_v
+    cy = (dy_v - my[:, None]) * nb_v
+    cxx = np.sum(cx * cx, axis=1) * inv_cnt
+    cyy = np.sum(cy * cy, axis=1) * inv_cnt
+    cxy = np.sum(cx * cy, axis=1) * inv_cnt
+
+    tr = cxx + cyy
+    diff = cxx - cyy
+    rad = np.hypot(diff, 2.0 * cxy)
+    lam1 = 0.5 * (tr + rad)
+    lam2 = np.maximum(0.0, 0.5 * (tr - rad))
+
+    linear = (lam1 >= 0.0025) & (lam1 >= 6.0 * np.maximum(lam2, 1e-6))
+    n_lin = int(np.count_nonzero(linear))
+    if n_lin < 10:
+        return n_lin, 0.0, 0.0, 0.0
+
+    theta_n = 0.5 * np.arctan2(2.0 * cxy[linear], diff[linear]) + (0.5 * math.pi)
+    nx = np.cos(theta_n)
+    ny = np.sin(theta_n)
+
+    hxx = float(np.sum(nx * nx))
+    hyy = float(np.sum(ny * ny))
+    hxy = float(np.sum(nx * ny))
+
+    h_tr = hxx + hyy
+    h_diff = hxx - hyy
+    h_rad = math.hypot(h_diff, 2.0 * hxy)
+    mu1 = 0.5 * (h_tr + h_rad)
+    mu2 = max(0.0, 0.5 * (h_tr - h_rad))
+    alpha1 = 0.5 * math.atan2(2.0 * hxy, h_diff)
+    return n_lin, mu1, mu2, alpha1
+
+
+@dataclass
+class Keyframe2D:
+    x: float
+    y: float
+    yaw: float
+    cum_dist: float
+    occ_bx: np.ndarray
+    occ_by: np.ndarray
+    free_bx: np.ndarray
+    free_by: np.ndarray
+
+
+def _se2_relative(
+    xa: float, ya: float, ta: float, xb: float, yb: float, tb: float
+) -> Tuple[float, float, float]:
+    ca, sa = math.cos(ta), math.sin(ta)
+    dx, dy = xb - xa, yb - ya
+    return ca * dx + sa * dy, -sa * dx + ca * dy, wrap_angle(tb - ta)
+
+
+def optimize_pose_graph_se2(
+    poses: np.ndarray,
+    odom_edges: List[Tuple[int, int, float, float, float]],
+    loop_edges: List[Tuple[int, int, float, float, float]],
+    iterations: int = 5,
+) -> Optional[np.ndarray]:
+    """Motion-covariance-weighted SE(2) Gauss-Newton pose graph optimizer (pure NumPy)."""
+    k_cnt = int(poses.shape[0])
+    if k_cnt < 2 or not loop_edges:
+        return poses.copy()
+
+    x = poses.astype(np.float64).copy()
+    dim = 3 * k_cnt
+
+    # Pre-build edge list with motion-proportional stiffness so straight hallways
+    # stay rigid while corner turns smoothly absorb quadruped angular slip.
+    weighted_edges: List[Tuple[int, int, float, float, float, float, float]] = []
+    for a, b, mx, my, mt in odom_edges:
+        d_step = math.hypot(mx, my)
+        a_step = abs(mt)
+        w_xy = 1.0 / (0.001 + 0.025 * d_step * d_step)
+        w_th = 1.0 / (0.0002 + 0.08 * a_step * a_step)
+        weighted_edges.append((a, b, mx, my, mt, w_xy, w_th))
+    for a, b, mx, my, mt in loop_edges:
+        weighted_edges.append((a, b, mx, my, mt, 1800.0, 7200.0))
+
+    for _ in range(max(1, int(iterations))):
+        h_mat = np.eye(dim, dtype=np.float64) * 1e-3
+        g_vec = np.zeros(dim, dtype=np.float64)
+        # Anchor keyframe 0
+        h_mat[0, 0] += 1e6
+        h_mat[1, 1] += 1e6
+        h_mat[2, 2] += 1e6
+
+        for a, b, mx, my, mt, w_xy, w_th in weighted_edges:
+            xa, ya, ta = x[a, 0], x[a, 1], x[a, 2]
+            xb, yb, tb = x[b, 0], x[b, 1], x[b, 2]
+            ca, sa = math.cos(ta), math.sin(ta)
+            dx, dy = xb - xa, yb - ya
+            zx = ca * dx + sa * dy
+            zy = -sa * dx + ca * dy
+            zt = wrap_angle(tb - ta)
+
+            rx = zx - mx
+            ry = zy - my
+            rt = wrap_angle(zt - mt)
+
+            j_a = np.array(
+                [[-ca, -sa, zy], [sa, -ca, -zx], [0.0, 0.0, -1.0]], dtype=np.float64
+            )
+            j_b = np.array(
+                [[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]], dtype=np.float64
+            )
+            w_diag = np.array([w_xy, w_xy, w_th], dtype=np.float64)
+            r_vec = np.array([rx, ry, rt], dtype=np.float64)
+
+            ja_w = j_a.T * w_diag
+            jb_w = j_b.T * w_diag
+
+            ia, ib = 3 * a, 3 * b
+            g_vec[ia : ia + 3] += ja_w @ r_vec
+            g_vec[ib : ib + 3] += jb_w @ r_vec
+
+            h_mat[ia : ia + 3, ia : ia + 3] += ja_w @ j_a
+            h_mat[ia : ia + 3, ib : ib + 3] += ja_w @ j_b
+            h_mat[ib : ib + 3, ia : ia + 3] += jb_w @ j_a
+            h_mat[ib : ib + 3, ib : ib + 3] += jb_w @ j_b
+
+        try:
+            delta = np.linalg.solve(h_mat, -g_vec)
+        except np.linalg.LinAlgError:
+            return None
+        if not np.all(np.isfinite(delta)):
+            return None
+
+        x[:, 0] += delta[0::3]
+        x[:, 1] += delta[1::3]
+        x[:, 2] = np.arctan2(
+            np.sin(x[:, 2] + delta[2::3]), np.cos(x[:, 2] + delta[2::3])
+        )
+        if float(np.max(np.abs(delta))) < 1e-4:
+            break
+
+    return x
 
 
 class VoxelGrid2DAccumulator:
-    """Auto-expanding Log-Odds 2D grid with XY scan-to-map correlative alignment."""
+    """Keyframe Submap + SE(2) Pose-Graph Loop-Closure 2D Occupancy Mapper."""
 
     def __init__(
         self,
@@ -129,27 +326,38 @@ class VoxelGrid2DAccumulator:
         min_occ_neighbors: int = 2,
         close_wall_gaps: bool = True,
         free_fill_iters: int = 2,
-        crop_padding_cells: int = 20,
+        crop_padding_cells: int = 80,
         track_robot_z: bool = False,
         lock_confirmed_walls: bool = True,
         free_erode_min_range: float = 0.85,
         enable_xy_alignment: bool = True,
         normal_only_alignment: bool = True,
-        max_xy_corr_m: float = 0.45,
-        enable_yaw_alignment: bool = False,
-        max_yaw_corr_deg: float = 2.0,
-        match_search_cells: int = 8,
-        match_yaw_deg: float = 0.8,
-        match_yaw_step_deg: float = 0.4,
-        match_prior_weight: float = 0.018,
-        match_yaw_prior_weight: float = 0.25,
+        enable_loop_closure: bool = True,
+        keyframe_dist_m: float = 0.30,
+        keyframe_yaw_deg: float = 8.0,
+        local_submap_keyframes: int = 32,
+        max_keyframes: int = 800,
+        loop_min_travel_m: float = 12.0,
+        loop_trigger_radius_m: float = 6.0,
+        loop_coarse_xy_m: float = 3.00,
+        loop_coarse_yaw_deg: float = 22.0,
+        loop_min_score: float = 53.0,
+        # Kept for backward parameter compatibility
+        max_xy_corr_m: float = 50.0,
+        enable_yaw_alignment: bool = True,
+        max_yaw_corr_deg: float = 180.0,
+        match_search_cells: int = 5,
+        match_yaw_deg: float = 1.5,
+        match_yaw_step_deg: float = 0.5,
+        match_prior_weight: float = 80.0,
+        match_yaw_prior_weight: float = 1.0,
         match_min_overlap: float = 0.25,
-        match_min_gain: float = 0.15,
+        match_min_gain: float = 1.0,
         match_max_step_cells: int = 2,
-        match_min_map_cells: int = 40,
-        match_min_scan_cells: int = 15,
-        match_min_yaw_scan_cells: int = 60,
-        match_max_scan_points: int = 500,
+        match_min_map_cells: int = 35,
+        match_min_scan_cells: int = 16,
+        match_min_yaw_scan_cells: int = 22,
+        match_max_scan_points: int = 360,
     ) -> None:
         self.resolution = float(resolution)
         self.inv_res = 1.0 / self.resolution
@@ -178,52 +386,58 @@ class VoxelGrid2DAccumulator:
         self.min_occ_neighbors = max(0, int(min_occ_neighbors))
         self.close_wall_gaps = bool(close_wall_gaps)
         self.free_fill_iters = max(0, int(free_fill_iters))
-        self.crop_padding_cells = max(2, int(crop_padding_cells))
+        self.crop_padding_cells = max(10, int(crop_padding_cells))
         self.track_robot_z = bool(track_robot_z)
         self.lock_confirmed_walls = bool(lock_confirmed_walls)
         self.free_erode_min_range_sq = max(0.0, float(free_erode_min_range)) ** 2
 
-        # Correlative XY + micro-yaw scan-to-map alignment parameters
+        # Local-submap frontend & Pose-graph loop-closure backend config
         self.enable_xy_alignment = bool(enable_xy_alignment)
         self.normal_only_alignment = bool(normal_only_alignment)
-        self.max_xy_corr_m = max(0.05, float(max_xy_corr_m))
         self.enable_yaw_alignment = bool(enable_yaw_alignment)
-        self.max_yaw_corr_rad = math.radians(max(0.0, float(max_yaw_corr_deg)))
-        self.match_search_cells = max(1, int(match_search_cells))
-        self.match_prior_weight = float(match_prior_weight)
-        self.match_yaw_prior_weight = float(match_yaw_prior_weight)
-        self.match_min_overlap = float(match_min_overlap)
-        self.match_min_gain = float(match_min_gain)
-        self.match_max_step_cells = max(1, int(match_max_step_cells))
-        self.match_min_map_cells = max(10, int(match_min_map_cells))
-        self.match_min_scan_cells = max(5, int(match_min_scan_cells))
-        self.match_min_yaw_scan_cells = max(25, int(match_min_yaw_scan_cells))
-        self.match_max_scan_points = max(64, int(match_max_scan_points))
+        self.enable_loop_closure = bool(enable_loop_closure)
 
-        yaw_step = max(0.2, float(match_yaw_step_deg))
-        n_yaw = max(0, int(round(float(match_yaw_deg) / yaw_step)))
+        self.keyframe_dist_m = max(0.15, float(keyframe_dist_m))
+        self.keyframe_yaw_rad = math.radians(max(3.0, float(keyframe_yaw_deg)))
+        self.local_submap_keyframes = max(10, int(local_submap_keyframes))
+        self.max_keyframes = max(100, int(max_keyframes))
+        self.loop_min_travel_m = max(5.0, float(loop_min_travel_m))
+        self.loop_trigger_radius_m = max(1.5, float(loop_trigger_radius_m))
+        self.loop_coarse_xy_m = max(1.0, float(loop_coarse_xy_m))
+        self.loop_coarse_yaw_deg = max(6.0, float(loop_coarse_yaw_deg))
+        self.loop_min_score = float(loop_min_score)
+
+        self.match_search_cells = max(2, min(10, int(match_search_cells)))
+        self.match_min_map_cells = max(15, int(match_min_map_cells))
+        self.match_min_scan_cells = max(10, int(match_min_scan_cells))
+        self.match_min_yaw_scan_cells = max(16, int(match_min_yaw_scan_cells))
+        self.match_max_scan_points = max(100, int(match_max_scan_points))
+
+        yaw_step = max(0.25, float(match_yaw_step_deg))
+        n_yaw = max(1, int(round(max(0.5, float(match_yaw_deg)) / yaw_step)))
         self._yaw_cands_deg = np.arange(-n_yaw, n_yaw + 1, dtype=np.float64) * yaw_step
         self._yaw_cands_rad = np.deg2rad(self._yaw_cands_deg)
 
-        # Precompute candidate (sx, sy) search offsets and quadratic prior distances
         r = self.match_search_cells
         sy_g, sx_g = np.mgrid[-r : r + 1, -r : r + 1]
-        self._shifts_x = sx_g.ravel().astype(np.int32)[:, None]  # (K, 1)
-        self._shifts_y = sy_g.ravel().astype(np.int32)[:, None]  # (K, 1)
-        self._shifts_sq = (
-            self._shifts_x[:, 0].astype(np.float32) ** 2
-            + self._shifts_y[:, 0].astype(np.float32) ** 2
-        )
+        self._shifts_x = sx_g.ravel().astype(np.int32)[:, None]
+        self._shifts_y = sy_g.ravel().astype(np.int32)[:, None]
+        self._shifts_dx_m = self._shifts_x[:, 0].astype(np.float32) * self.resolution
+        self._shifts_dy_m = self._shifts_y[:, 0].astype(np.float32) * self.resolution
+        self._shifts_m_sq = self._shifts_dx_m ** 2 + self._shifts_dy_m ** 2
         self._zero_shift_idx = int(
             np.nonzero((self._shifts_x[:, 0] == 0) & (self._shifts_y[:, 0] == 0))[0][0]
         )
 
-        # Dynamic map -> odom SE(2) correction: p_map = R(corr_theta) * p_odom + (corr_x, corr_y)
+        # Dynamic map -> odom SE(2) transform: p_map = R(corr_theta) * p_odom + (corr_x, corr_y)
         self.corr_x: float = 0.0
         self.corr_y: float = 0.0
         self.corr_theta: float = 0.0
         self.align_updates: int = 0
+        self.loop_closures: int = 0
+        self.last_loop_info: str = ''
 
+        # Global grid state
         self.initialized: bool = False
         self.origin_x: float = 0.0
         self.origin_y: float = 0.0
@@ -232,16 +446,26 @@ class VoxelGrid2DAccumulator:
         self.log_odds: Optional[np.ndarray] = None
         self.seen: Optional[np.ndarray] = None
 
-        self._score_field: Optional[np.ndarray] = None
-        self._score_dirty: bool = True
-        self._score_wall_count: int = 0
-        self._score_last_build_frame: int = -100
+        # Active local submap Gaussian field (built ONLY from recent keyframes!)
+        self._local_field: Optional[np.ndarray] = None
+        self._local_origin_x: float = 0.0
+        self._local_origin_y: float = 0.0
+        self._local_w: int = 0
+        self._local_h: int = 0
+        self._local_wall_count: int = 0
+
+        # Keyframe pose graph
+        self.keyframes: List[Keyframe2D] = []
+        self.odom_edges: List[Tuple[int, int, float, float, float]] = []
+        self.loop_edges: List[Tuple[int, int, float, float, float]] = []
+        self._last_loop_kf: int = -100
+        self._last_loop_attempt_kf: int = -100
 
         self.z_ref: Optional[float] = None
         self.frame_count: int = 0
         self.dirty: bool = False
 
-        # Precompute robot footprint clearing disk offsets in cell coordinates
+        # Precompute robot footprint clearing disk offsets
         rad_cells = int(math.ceil(self.robot_clear_radius * self.inv_res))
         yy, xx = np.mgrid[-rad_cells : rad_cells + 1, -rad_cells : rad_cells + 1]
         disk = (xx * xx + yy * yy) <= (rad_cells * rad_cells)
@@ -254,6 +478,62 @@ class VoxelGrid2DAccumulator:
         self._core_dx = cxx[cdisk].astype(np.int32)
         self._core_dy = cyy[cdisk].astype(np.int32)
 
+    # ------------------------------------------------------------------
+    # Coordinate helpers
+    # ------------------------------------------------------------------
+    def odom_to_map_pose(
+        self, rx_o: float, ry_o: float, ryaw_o: float
+    ) -> Tuple[float, float, float]:
+        c = math.cos(self.corr_theta)
+        s = math.sin(self.corr_theta)
+        mx = rx_o * c - ry_o * s + self.corr_x
+        my = rx_o * s + ry_o * c + self.corr_y
+        myaw = wrap_angle(ryaw_o + self.corr_theta)
+        return mx, my, myaw
+
+    def set_map_pose_for_odom(
+        self,
+        mx: float,
+        my: float,
+        myaw: float,
+        rx_o: float,
+        ry_o: float,
+        ryaw_o: float,
+    ) -> None:
+        self.corr_theta = wrap_angle(myaw - ryaw_o)
+        c = math.cos(self.corr_theta)
+        s = math.sin(self.corr_theta)
+        self.corr_x = mx - (rx_o * c - ry_o * s)
+        self.corr_y = my - (rx_o * s + ry_o * c)
+
+    @staticmethod
+    def _body_to_world(
+        bx: np.ndarray, by: np.ndarray, rx: float, ry: float, ryaw: float
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        c = float(math.cos(ryaw))
+        s = float(math.sin(ryaw))
+        return rx + bx * c - by * s, ry + bx * s + by * c
+
+    def _downsample_body_points(
+        self, dx_o: np.ndarray, dy_o: np.ndarray, ryaw_o: float, cell_m: float
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        if dx_o.size == 0:
+            empty = np.empty(0, dtype=np.float32)
+            return empty, empty
+        c = float(math.cos(ryaw_o))
+        s = float(math.sin(ryaw_o))
+        bx = (dx_o * c + dy_o * s).astype(np.float32)
+        by = (-dx_o * s + dy_o * c).astype(np.float32)
+        inv_c = 1.0 / cell_m
+        ix = np.floor(bx * inv_c).astype(np.int64)
+        iy = np.floor(by * inv_c).astype(np.int64)
+        keys = (ix + 100000) * 200001 + (iy + 100000)
+        _, first_idx = np.unique(keys, return_index=True)
+        return bx[first_idx], by[first_idx]
+
+    # ------------------------------------------------------------------
+    # Grid management & rasterization
+    # ------------------------------------------------------------------
     def _init_grid(self, center_x: float, center_y: float) -> None:
         half_m = 0.5 * self.initial_cells * self.resolution
         self.origin_x = math.floor((center_x - half_m) * self.inv_res) * self.resolution
@@ -262,8 +542,6 @@ class VoxelGrid2DAccumulator:
         self.height = self.initial_cells
         self.log_odds = np.zeros((self.height, self.width), dtype=np.int16)
         self.seen = np.zeros((self.height, self.width), dtype=np.uint8)
-        self._score_field = None
-        self._score_dirty = True
         self.initialized = True
 
     def _ensure_bounds(self, min_x: float, max_x: float, min_y: float, max_y: float) -> None:
@@ -276,23 +554,28 @@ class VoxelGrid2DAccumulator:
         gy_min = int(math.floor((min_y - self.origin_y) * self.inv_res))
         gy_max = int(math.floor((max_y - self.origin_y) * self.inv_res))
 
-        pad_left = 0
-        pad_right = 0
-        pad_bottom = 0
-        pad_top = 0
-
-        if gx_min < margin_cells:
-            need = margin_cells - gx_min
-            pad_left = int(math.ceil(need / self.expand_cells)) * self.expand_cells
-        if gx_max >= self.width - margin_cells:
-            need = gx_max - (self.width - margin_cells) + 1
-            pad_right = int(math.ceil(need / self.expand_cells)) * self.expand_cells
-        if gy_min < margin_cells:
-            need = margin_cells - gy_min
-            pad_bottom = int(math.ceil(need / self.expand_cells)) * self.expand_cells
-        if gy_max >= self.height - margin_cells:
-            need = gy_max - (self.height - margin_cells) + 1
-            pad_top = int(math.ceil(need / self.expand_cells)) * self.expand_cells
+        pad_left = (
+            int(math.ceil((margin_cells - gx_min) / self.expand_cells)) * self.expand_cells
+            if gx_min < margin_cells
+            else 0
+        )
+        pad_right = (
+            int(math.ceil((gx_max - (self.width - margin_cells) + 1) / self.expand_cells))
+            * self.expand_cells
+            if gx_max >= self.width - margin_cells
+            else 0
+        )
+        pad_bottom = (
+            int(math.ceil((margin_cells - gy_min) / self.expand_cells)) * self.expand_cells
+            if gy_min < margin_cells
+            else 0
+        )
+        pad_top = (
+            int(math.ceil((gy_max - (self.height - margin_cells) + 1) / self.expand_cells))
+            * self.expand_cells
+            if gy_max >= self.height - margin_cells
+            else 0
+        )
 
         if pad_left == 0 and pad_right == 0 and pad_bottom == 0 and pad_top == 0:
             return
@@ -325,364 +608,632 @@ class VoxelGrid2DAccumulator:
         self.origin_y -= pad_bottom * self.resolution
         self.width = new_w
         self.height = new_h
-        self._score_field = None
-        self._score_dirty = True
 
-    def _rebuild_score_field(self) -> None:
-        """Build 3-level blurred wall likelihood field (4=exact, 2=1-cell, 1=2-cell)."""
-        if not self.initialized or self.log_odds is None:
-            self._score_field = None
-            self._score_wall_count = 0
-            self._score_dirty = False
-            return
+    def _stamp_footprint_on_arrays(
+        self,
+        lo: np.ndarray,
+        seen: np.ndarray,
+        origin_x: float,
+        origin_y: float,
+        rx_map: float,
+        ry_map: float,
+    ) -> None:
+        h, w = lo.shape
+        cx = int(math.floor((rx_map - origin_x) * self.inv_res))
+        cy = int(math.floor((ry_map - origin_y) * self.inv_res))
 
-        occ = self.log_odds >= self.occ_threshold
+        gx = cx + self._disk_dx
+        gy = cy + self._disk_dy
+        valid = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
+        gx, gy = gx[valid], gy[valid]
+        if gx.size > 0:
+            non_occ = lo[gy, gx] <= 0
+            if np.any(non_occ):
+                fgx, fgy = gx[non_occ], gy[non_occ]
+                seen[fgy, fgx] = 1
+                lo[fgy, fgx] = np.minimum(lo[fgy, fgx], np.int16(self.free_threshold))
+
+        cgx = cx + self._core_dx
+        cgy = cy + self._core_dy
+        cvalid = (cgx >= 0) & (cgx < w) & (cgy >= 0) & (cgy < h)
+        cgx, cgy = cgx[cvalid], cgy[cvalid]
+        if cgx.size > 0:
+            if self.lock_confirmed_walls:
+                unlocked = lo[cgy, cgx] < self.strong_occ_threshold
+                cgx, cgy = cgx[unlocked], cgy[unlocked]
+            if cgx.size > 0:
+                seen[cgy, cgx] = 1
+                lo[cgy, cgx] = self.log_odds_min
+
+    def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
+        r = self.robot_clear_radius
+        self._ensure_bounds(rx_map - r, rx_map + r, ry_map - r, ry_map + r)
+        self._stamp_footprint_on_arrays(
+            self.log_odds, self.seen, self.origin_x, self.origin_y, rx_map, ry_map
+        )
+        self.dirty = True
+
+    def _rasterize_world_scan_into_arrays(
+        self,
+        lo: np.ndarray,
+        seen: np.ndarray,
+        origin_x: float,
+        origin_y: float,
+        rx_map: float,
+        ry_map: float,
+        ox_map: np.ndarray,
+        oy_map: np.ndarray,
+        fx_map: np.ndarray,
+        fy_map: np.ndarray,
+        l_occ: int,
+        l_free: int,
+    ) -> Tuple[int, int]:
+        h, w = lo.shape
+        lo_flat = lo.ravel()
+        seen_flat = seen.ravel()
+        occ_count = 0
+        free_count = 0
+        uniq_occ = np.empty(0, dtype=np.int64)
+
+        if ox_map.size > 0:
+            gx = np.floor((ox_map - origin_x) * self.inv_res).astype(np.int64)
+            gy = np.floor((oy_map - origin_y) * self.inv_res).astype(np.int64)
+            inb = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
+            if np.any(inb):
+                uniq_occ = np.unique(gy[inb] * w + gx[inb])
+                lo_flat[uniq_occ] = np.minimum(
+                    lo_flat[uniq_occ].astype(np.int32) + l_occ,
+                    self.log_odds_max,
+                ).astype(np.int16)
+                seen_flat[uniq_occ] = 1
+                occ_count = int(uniq_occ.size)
+
+        if fx_map.size > 0:
+            gx = np.floor((fx_map - origin_x) * self.inv_res).astype(np.int64)
+            gy = np.floor((fy_map - origin_y) * self.inv_res).astype(np.int64)
+            inb = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
+            if np.any(inb):
+                uniq_free = np.unique(gy[inb] * w + gx[inb])
+                if uniq_occ.size > 0:
+                    uniq_free = uniq_free[
+                        np.isin(uniq_free, uniq_occ, assume_unique=True, invert=True)
+                    ]
+                if uniq_free.size > 0:
+                    cur_lo = lo_flat[uniq_free]
+                    if self.lock_confirmed_walls:
+                        unlocked = cur_lo < self.strong_occ_threshold
+                        uniq_free = uniq_free[unlocked]
+                        cur_lo = cur_lo[unlocked]
+                    if uniq_free.size > 0 and self.free_erode_min_range_sq > 0.0:
+                        ux = (
+                            (uniq_free % w).astype(np.float32) * self.resolution
+                            + origin_x
+                            + 0.5 * self.resolution
+                        )
+                        uy = (
+                            (uniq_free // w).astype(np.float32) * self.resolution
+                            + origin_y
+                            + 0.5 * self.resolution
+                        )
+                        cell_dsq = (ux - rx_map) ** 2 + (uy - ry_map) ** 2
+                        can_upd = (cur_lo <= 0) | (cell_dsq >= self.free_erode_min_range_sq)
+                        uniq_free = uniq_free[can_upd]
+                if uniq_free.size > 0:
+                    lo_flat[uniq_free] = np.maximum(
+                        lo_flat[uniq_free].astype(np.int32) - l_free,
+                        self.log_odds_min,
+                    ).astype(np.int16)
+                    seen_flat[uniq_free] = 1
+                    free_count = int(uniq_free.size)
+
+        self._stamp_footprint_on_arrays(lo, seen, origin_x, origin_y, rx_map, ry_map)
+        return occ_count, free_count
+
+    def _build_submap_from_keyframes(
+        self, kfs: List[Keyframe2D], pad_m: float = 1.5
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]:
+        """Build (walls_bool, seen_u8, log_odds_i16, origin_x, origin_y) from a keyframe slice."""
+        if not kfs:
+            return None
+
+        world_scans = []
+        min_x = min(kf.x for kf in kfs) - self.robot_clear_radius
+        max_x = max(kf.x for kf in kfs) + self.robot_clear_radius
+        min_y = min(kf.y for kf in kfs) - self.robot_clear_radius
+        max_y = max(kf.y for kf in kfs) + self.robot_clear_radius
+
+        for kf in kfs:
+            ox, oy = self._body_to_world(kf.occ_bx, kf.occ_by, kf.x, kf.y, kf.yaw)
+            fx, fy = self._body_to_world(kf.free_bx, kf.free_by, kf.x, kf.y, kf.yaw)
+            if ox.size > 0:
+                min_x = min(min_x, float(ox.min()))
+                max_x = max(max_x, float(ox.max()))
+                min_y = min(min_y, float(oy.min()))
+                max_y = max(max_y, float(oy.max()))
+            if fx.size > 0:
+                min_x = min(min_x, float(fx.min()))
+                max_x = max(max_x, float(fx.max()))
+                min_y = min(min_y, float(fy.min()))
+                max_y = max(max_y, float(fy.max()))
+            world_scans.append((kf, ox, oy, fx, fy))
+
+        ox0 = math.floor((min_x - pad_m) * self.inv_res) * self.resolution
+        oy0 = math.floor((min_y - pad_m) * self.inv_res) * self.resolution
+        w = min(
+            self.max_grid_cells,
+            max(32, int(math.ceil((max_x + pad_m - ox0) * self.inv_res)) + 2),
+        )
+        h = min(
+            self.max_grid_cells,
+            max(32, int(math.ceil((max_y + pad_m - oy0) * self.inv_res)) + 2),
+        )
+
+        lo = np.zeros((h, w), dtype=np.int16)
+        seen = np.zeros((h, w), dtype=np.uint8)
+        l_occ_kf = max(self.log_odds_occ, 45)
+        l_free_kf = max(self.log_odds_free, 12)
+
+        for kf, ox, oy, fx, fy in world_scans:
+            self._rasterize_world_scan_into_arrays(
+                lo, seen, ox0, oy0, kf.x, kf.y, ox, oy, fx, fy, l_occ_kf, l_free_kf
+            )
+
+        occ = lo >= self.occ_threshold
         if self.min_occ_neighbors > 0:
             nb = _neighbor_sum_3x3(occ)
             walls = (occ & (nb >= self.min_occ_neighbors)) | (
-                self.log_odds >= self.strong_occ_threshold
+                lo >= self.strong_occ_threshold
             )
         else:
             walls = occ
+        return walls, seen, lo, ox0, oy0
 
-        self._score_wall_count = int(np.count_nonzero(walls))
-        if self._score_wall_count < self.match_min_map_cells:
-            self._score_field = None
-            self._score_dirty = False
-            self._score_last_build_frame = self.frame_count
+    def _rebuild_local_submap_field(self) -> None:
+        recent = self.keyframes[-self.local_submap_keyframes :]
+        built = self._build_submap_from_keyframes(recent, pad_m=1.2)
+        if built is None:
+            self._local_field = None
+            self._local_wall_count = 0
             return
+        walls, seen, _, ox0, oy0 = built
+        self._local_wall_count = int(np.count_nonzero(walls))
+        if self._local_wall_count < self.match_min_map_cells:
+            self._local_field = None
+            return
+        self._local_field = build_wall_gaussian_field(
+            walls,
+            seen,
+            resolution=self.resolution,
+            sigma_m=0.08,
+            max_dist_m=0.40,
+            unseen_score=22.0,
+        )
+        self._local_origin_x = ox0
+        self._local_origin_y = oy0
+        self._local_h, self._local_w = self._local_field.shape
 
-        d1 = _dilate_3x3_bool(walls)
-        d2 = _dilate_3x3_bool(d1)
-        field = np.zeros(walls.shape, dtype=np.uint8)
-        # Assign neutral score 2 to unexplored cells (seen == 0) so newly revealed
-        # corridor frontier wall tips are never pulled backward onto existing walls.
-        if self.seen is not None:
-            field[self.seen == 0] = 2
-        field[d2] = 2
-        field[d1] = 3
-        field[walls] = 4
+    def _rebuild_global_grid_from_keyframes(self) -> None:
+        built = self._build_submap_from_keyframes(self.keyframes, pad_m=2.0)
+        if built is None:
+            return
+        _, seen, lo, ox0, oy0 = built
+        self.log_odds = lo
+        self.seen = seen
+        self.origin_x = ox0
+        self.origin_y = oy0
+        self.height, self.width = lo.shape
+        self.initialized = True
+        self.dirty = True
 
-        self._score_field = field
-        self._score_dirty = False
-        self._score_last_build_frame = self.frame_count
-
-    @staticmethod
-    def _project_shift_to_wall_normals(
-        wx: np.ndarray,
-        wy: np.ndarray,
-        dx_m: float,
-        dy_m: float,
-    ) -> Tuple[float, float]:
-        """Project candidate XY shift onto observable linear wall normals.
-
-        Suppresses unobservable tangential sliding along straight corridors and
-        ignores non-linear clutter blobs (pillars, furniture, vegetation).
-        """
-        n = int(wx.size)
-        if n < 12:
-            return 0.0, 0.0
-        if n > 300:
-            step = max(1, n // 300)
-            wx = wx[::step][:300]
-            wy = wy[::step][:300]
-
-        dx_mat = wx[:, None] - wx[None, :]
-        dy_mat = wy[:, None] - wy[None, :]
-        nb = (dx_mat * dx_mat + dy_mat * dy_mat) <= (0.45 * 0.45)
-        counts = np.sum(nb, axis=1)
-        valid_patch = counts >= 4
-        if int(np.count_nonzero(valid_patch)) < 10:
-            return 0.0, 0.0
-
-        dx_v = dx_mat[valid_patch]
-        dy_v = dy_mat[valid_patch]
-        nb_v = nb[valid_patch]
-        inv_cnt = 1.0 / counts[valid_patch].astype(np.float32)
-
-        mx = np.sum(dx_v * nb_v, axis=1) * inv_cnt
-        my = np.sum(dy_v * nb_v, axis=1) * inv_cnt
-        cx = (dx_v - mx[:, None]) * nb_v
-        cy = (dy_v - my[:, None]) * nb_v
-        cxx = np.sum(cx * cx, axis=1) * inv_cnt
-        cyy = np.sum(cy * cy, axis=1) * inv_cnt
-        cxy = np.sum(cx * cy, axis=1) * inv_cnt
-
-        tr = cxx + cyy
-        diff = cxx - cyy
-        rad = np.hypot(diff, 2.0 * cxy)
-        lam1 = 0.5 * (tr + rad)
-        lam2 = np.maximum(0.0, 0.5 * (tr - rad))
-
-        linear = (lam1 >= 0.0025) & (lam1 >= 6.0 * np.maximum(lam2, 1e-6))
-        if int(np.count_nonzero(linear)) < 10:
-            return 0.0, 0.0
-
-        theta_n = 0.5 * np.arctan2(2.0 * cxy[linear], diff[linear]) + (0.5 * math.pi)
-        nx = np.cos(theta_n)
-        ny = np.sin(theta_n)
-
-        hxx = float(np.sum(nx * nx))
-        hyy = float(np.sum(ny * ny))
-        hxy = float(np.sum(nx * ny))
-
-        h_tr = hxx + hyy
-        h_diff = hxx - hyy
-        h_rad = math.hypot(h_diff, 2.0 * hxy)
-        mu1 = 0.5 * (h_tr + h_rad)
-        mu2 = max(0.0, 0.5 * (h_tr - h_rad))
-
-        if mu1 < 10.0:
-            return 0.0, 0.0
-
-        alpha1 = 0.5 * math.atan2(2.0 * hxy, h_diff)
-        e1x = math.cos(alpha1)
-        e1y = math.sin(alpha1)
-        e2x = -e1y
-        e2y = e1x
-
-        proj1 = dx_m * e1x + dy_m * e1y
-        proj2 = dx_m * e2x + dy_m * e2y
-
-        # Zero out secondary axis unless a genuine corner / orthogonal wall is observed
-        if mu2 < 10.0 or mu2 < 0.18 * mu1:
-            proj2 = 0.0
-
-        return proj1 * e1x + proj2 * e2x, proj1 * e1y + proj2 * e2y
-
-    def _odom_to_map_xy(self, x_o: np.ndarray, y_o: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        if abs(self.corr_theta) < 1e-7:
-            return x_o + self.corr_x, y_o + self.corr_y
-        c = float(math.cos(self.corr_theta))
-        s = float(math.sin(self.corr_theta))
-        return x_o * c - y_o * s + self.corr_x, x_o * s + y_o * c + self.corr_y
-
-    def _odom_to_map_point(self, x_o: float, y_o: float) -> Tuple[float, float]:
-        if abs(self.corr_theta) < 1e-7:
-            return x_o + self.corr_x, y_o + self.corr_y
-        c = math.cos(self.corr_theta)
-        s = math.sin(self.corr_theta)
-        return x_o * c - y_o * s + self.corr_x, x_o * s + y_o * c + self.corr_y
-
-    def _align_xy(
+    # ------------------------------------------------------------------
+    # Frontend: Local Sliding-Window Submap SE(2) Matcher
+    # ------------------------------------------------------------------
+    def _align_to_local_submap(
         self,
-        ox_odom: np.ndarray,
-        oy_odom: np.ndarray,
-        rx_odom: float = 0.0,
-        ry_odom: float = 0.0,
+        occ_bx: np.ndarray,
+        occ_by: np.ndarray,
+        pred_x: float,
+        pred_y: float,
+        pred_yaw: float,
     ) -> Tuple[float, float, float]:
-        """Estimate incremental XY (+ optional micro-yaw) map->odom correction."""
-        if not self.enable_xy_alignment or not self.initialized:
-            return 0.0, 0.0, 0.0
-
-        # Rebuild likelihood field periodically (every 3 frames or right after grid expansion)
-        if self._score_field is None or (
-            self._score_dirty and (self.frame_count - self._score_last_build_frame) >= 3
+        """Match body-frame obstacle scan against recent local submap Gaussian field."""
+        if (
+            not self.enable_xy_alignment
+            or self._local_field is None
+            or self._local_wall_count < self.match_min_map_cells
+            or occ_bx.size < self.match_min_scan_cells
         ):
-            self._rebuild_score_field()
-
-        if self._score_field is None or self._score_wall_count < self.match_min_map_cells:
             return 0.0, 0.0, 0.0
 
-        rx_m, ry_m = self._odom_to_map_point(rx_odom, ry_odom)
-        ox_m, oy_m = self._odom_to_map_xy(ox_odom, oy_odom)
+        bx = occ_bx
+        by = occ_by
+        if bx.size > self.match_max_scan_points:
+            step = max(1, int(bx.size) // self.match_max_scan_points)
+            bx = bx[::step][: self.match_max_scan_points]
+            by = by[::step][: self.match_max_scan_points]
+        n_pts = int(bx.size)
+        inv_n = 1.0 / float(n_pts)
 
-        gx = np.floor((ox_m - self.origin_x) * self.inv_res).astype(np.int32)
-        gy = np.floor((oy_m - self.origin_y) * self.inv_res).astype(np.int32)
-        inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
-        if not np.any(inb):
-            return 0.0, 0.0, 0.0
+        field = self._local_field
+        w = self._local_w
+        h = self._local_h
+        ox0 = self._local_origin_x
+        oy0 = self._local_origin_y
 
-        flat = gy[inb].astype(np.int64) * self.width + gx[inb].astype(np.int64)
-        uniq, first_idx = np.unique(flat, return_index=True)
-        n_pts = int(uniq.size)
-        if n_pts < self.match_min_scan_cells:
-            return 0.0, 0.0, 0.0
-
-        if n_pts > self.match_max_scan_points:
-            step = max(1, n_pts // self.match_max_scan_points)
-            sel = slice(0, None, step)
-            uniq = uniq[sel][: self.match_max_scan_points]
-            first_idx = first_idx[sel][: self.match_max_scan_points]
-            n_pts = int(uniq.size)
-
-        use_yaw = (
-            self.enable_yaw_alignment
-            and n_pts >= self.match_min_yaw_scan_cells
-            and self._yaw_cands_rad.size > 1
+        yaw_cands_rad = (
+            self._yaw_cands_rad
+            if (self.enable_yaw_alignment and n_pts >= self.match_min_yaw_scan_cells)
+            else np.array([0.0], dtype=np.float64)
+        )
+        yaw_cands_deg = (
+            self._yaw_cands_deg
+            if yaw_cands_rad.size > 1
+            else np.array([0.0], dtype=np.float64)
         )
 
-        ox_inb = ox_m[inb][first_idx].astype(np.float32)
-        oy_inb = oy_m[inb][first_idx].astype(np.float32)
+        xy_pen = 80.0 * self._shifts_m_sq
+        best_pen = -1e9
+        best_idx = self._zero_shift_idx
+        best_dyaw = 0.0
+        zero_pen = 0.0
+        best_vals_row: Optional[np.ndarray] = None
+        best_valid_row: Optional[np.ndarray] = None
+        best_wx: Optional[np.ndarray] = None
+        best_wy: Optional[np.ndarray] = None
 
-        if not use_yaw:
-            ux = (uniq % self.width).astype(np.int32)
-            uy = (uniq // self.width).astype(np.int32)
-            tx = ux[None, :] + self._shifts_x
-            ty = uy[None, :] + self._shifts_y
-            valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
-            tx_c = np.clip(tx, 0, self.width - 1)
-            ty_c = np.clip(ty, 0, self.height - 1)
-            vals = np.where(valid, self._score_field[ty_c, tx_c], np.uint8(2))
-            raw_scores = np.sum(vals, axis=1, dtype=np.int32).astype(np.float32)
-            penalized = raw_scores - (self.match_prior_weight * float(n_pts)) * self._shifts_sq
-            best_idx = int(np.argmax(penalized))
-            if best_idx == self._zero_shift_idx:
-                return 0.0, 0.0, 0.0
-            zero_pen = float(penalized[self._zero_shift_idx])
-            best_pen = float(penalized[best_idx])
-            best_dyaw = 0.0
-            matched_wall_mask = valid[best_idx] & (vals[best_idx] >= 3)
+        for dyaw_rad, dyaw_deg in zip(yaw_cands_rad, yaw_cands_deg):
+            th = pred_yaw + float(dyaw_rad)
+            c = float(math.cos(th))
+            s = float(math.sin(th))
+            wx = pred_x + bx * c - by * s
+            wy = pred_y + bx * s + by * c
+
+            gx = np.floor((wx - ox0) * self.inv_res).astype(np.int32)
+            gy = np.floor((wy - oy0) * self.inv_res).astype(np.int32)
+            tx = gx[None, :] + self._shifts_x
+            ty = gy[None, :] + self._shifts_y
+            valid = (tx >= 0) & (tx < w) & (ty >= 0) & (ty < h)
+            tx_c = np.clip(tx, 0, w - 1)
+            ty_c = np.clip(ty, 0, h - 1)
+            vals = np.where(valid, field[ty_c, tx_c], np.float32(22.0))
+            mean_scores = np.sum(vals, axis=1, dtype=np.float32) * inv_n
+
+            penalized = mean_scores - xy_pen - (1.0 * float(dyaw_deg * dyaw_deg))
+            if abs(float(dyaw_deg)) < 1e-6:
+                zero_pen = float(penalized[self._zero_shift_idx])
+
+            idx = int(np.argmax(penalized))
+            cand_pen = float(penalized[idx])
+            if cand_pen > best_pen:
+                best_pen = cand_pen
+                best_idx = idx
+                best_dyaw = float(dyaw_rad)
+                best_vals_row = vals[idx]
+                best_valid_row = valid[idx]
+                best_wx = wx
+                best_wy = wy
+
+        if (
+            best_idx == self._zero_shift_idx
+            and abs(best_dyaw) < 1e-7
+        ) or best_vals_row is None:
+            return 0.0, 0.0, 0.0
+
+        if best_pen <= zero_pen + 0.8:
+            return 0.0, 0.0, 0.0
+
+        matched_mask = best_valid_row & (best_vals_row >= 55.0)
+        wall_hits = int(np.count_nonzero(matched_mask))
+        if wall_hits < max(self.match_min_scan_cells, int(0.22 * n_pts)):
+            return 0.0, 0.0, 0.0
+
+        raw_dx = float(self._shifts_dx_m[best_idx])
+        raw_dy = float(self._shifts_dy_m[best_idx])
+
+        n_lin, mu1, mu2, alpha1 = analyze_wall_observability(
+            best_wx[matched_mask], best_wy[matched_mask]
+        )
+        if self.normal_only_alignment:
+            if mu1 < 10.0:
+                dx_m, dy_m = 0.0, 0.0
+            else:
+                e1x, e1y = math.cos(alpha1), math.sin(alpha1)
+                e2x, e2y = -e1y, e1x
+                p1 = raw_dx * e1x + raw_dy * e1y
+                p2 = raw_dx * e2x + raw_dy * e2y
+                if mu2 < 10.0 or mu2 < 0.18 * mu1:
+                    p2 = 0.0
+                dx_m = p1 * e1x + p2 * e2x
+                dy_m = p1 * e1y + p2 * e2y
         else:
-            px = ox_inb - float(rx_m)
-            py = oy_inb - float(ry_m)
-            xy_pen = (self.match_prior_weight * float(n_pts)) * self._shifts_sq
+            dx_m, dy_m = raw_dx, raw_dy
 
-            best_pen = -1e12
-            best_idx = self._zero_shift_idx
-            best_dyaw = 0.0
-            zero_pen = 0.0
-            matched_wall_mask = np.zeros(n_pts, dtype=bool)
+        # Suppress yaw correction in unstructured clutter lacking linear walls
+        dyaw = best_dyaw if n_lin >= 20 else 0.0
 
-            for dyaw_rad, dyaw_deg in zip(self._yaw_cands_rad, self._yaw_cands_deg):
-                c = float(math.cos(dyaw_rad))
-                s = float(math.sin(dyaw_rad))
-                rpx = px * c - py * s
-                rpy = px * s + py * c
-                ux = np.floor((rx_m + rpx - self.origin_x) * self.inv_res).astype(np.int32)
-                uy = np.floor((ry_m + rpy - self.origin_y) * self.inv_res).astype(np.int32)
-                tx = ux[None, :] + self._shifts_x
-                ty = uy[None, :] + self._shifts_y
-                valid = (tx >= 0) & (tx < self.width) & (ty >= 0) & (ty < self.height)
-                tx_c = np.clip(tx, 0, self.width - 1)
-                ty_c = np.clip(ty, 0, self.height - 1)
-                vals = np.where(valid, self._score_field[ty_c, tx_c], np.uint8(2))
-                raw_scores = np.sum(vals, axis=1, dtype=np.int32).astype(np.float32)
-                yaw_pen = self.match_yaw_prior_weight * float(n_pts) * float(dyaw_deg * dyaw_deg)
-                penalized = raw_scores - xy_pen - yaw_pen
-                if abs(float(dyaw_deg)) < 1e-6:
-                    zero_pen = float(penalized[self._zero_shift_idx])
-                idx = int(np.argmax(penalized))
-                cand_pen = float(penalized[idx])
-                if cand_pen > best_pen:
-                    best_pen = cand_pen
-                    best_idx = idx
-                    best_dyaw = float(dyaw_rad)
-                    matched_wall_mask = valid[idx] & (vals[idx] >= 3)
+        apply_dx = max(-0.07, min(0.07, 0.50 * dx_m))
+        apply_dy = max(-0.07, min(0.07, 0.50 * dy_m))
+        apply_dyaw = max(-math.radians(1.0), min(math.radians(1.0), 0.45 * dyaw))
 
-            if best_idx == self._zero_shift_idx and abs(best_dyaw) < 1e-7:
-                return 0.0, 0.0, 0.0
-
-        # Require genuine overlap against confirmed SEEN walls (score >= 3) & clear gain
-        wall_hits = int(np.count_nonzero(matched_wall_mask))
-        min_wall_hits = max(
-            self.match_min_scan_cells,
-            int(math.ceil(self.match_min_overlap * float(n_pts))),
-        )
-        if wall_hits < min_wall_hits:
-            return 0.0, 0.0, 0.0
-        if best_pen <= zero_pen + (self.match_min_gain * float(n_pts)):
+        if math.hypot(apply_dx, apply_dy) < 0.004 and abs(apply_dyaw) < 1e-4:
             return 0.0, 0.0, 0.0
 
-        sx = int(self._shifts_x[best_idx, 0])
-        sy = int(self._shifts_y[best_idx, 0])
-        raw_dx_m = float(sx) * self.resolution
-        raw_dy_m = float(sy) * self.resolution
-
-        if self.normal_only_alignment and (sx != 0 or sy != 0):
-            dx_m, dy_m = self._project_shift_to_wall_normals(
-                ox_inb[matched_wall_mask],
-                oy_inb[matched_wall_mask],
-                raw_dx_m,
-                raw_dy_m,
-            )
-            dx_m *= 0.6
-            dy_m *= 0.6
-        else:
-            dx_m = raw_dx_m
-            dy_m = raw_dy_m
-
-        max_step_m = float(self.match_max_step_cells) * self.resolution
-        step_norm = math.hypot(dx_m, dy_m)
-        if step_norm > max_step_m:
-            scale = max_step_m / step_norm
-            dx_m *= scale
-            dy_m *= scale
-
-        new_theta = math.atan2(
-            math.sin(self.corr_theta + best_dyaw),
-            math.cos(self.corr_theta + best_dyaw),
-        )
-        new_theta = max(-self.max_yaw_corr_rad, min(self.max_yaw_corr_rad, new_theta))
-        applied_dyaw = math.atan2(
-            math.sin(new_theta - self.corr_theta),
-            math.cos(new_theta - self.corr_theta),
-        )
-        if step_norm < 0.005 and abs(applied_dyaw) < 1e-7:
-            return 0.0, 0.0, 0.0
-
-        new_rxm = rx_m + dx_m
-        new_rym = ry_m + dy_m
-        cn = math.cos(new_theta)
-        sn = math.sin(new_theta)
-        new_corr_x = new_rxm - (rx_odom * cn - ry_odom * sn)
-        new_corr_y = new_rym - (rx_odom * sn + ry_odom * cn)
-
-        # Anchor total XY correction within max_xy_corr_m of Go2's 3D LIO odometry
-        corr_norm = math.hypot(new_corr_x, new_corr_y)
-        if corr_norm > self.max_xy_corr_m:
-            c_scale = self.max_xy_corr_m / corr_norm
-            new_corr_x *= c_scale
-            new_corr_y *= c_scale
-
-        applied_dx = (rx_odom * cn - ry_odom * sn + new_corr_x) - rx_m
-        applied_dy = (rx_odom * sn + ry_odom * cn + new_corr_y) - ry_m
-        self.corr_x = new_corr_x
-        self.corr_y = new_corr_y
-        self.corr_theta = new_theta
         self.align_updates += 1
-        return applied_dx, applied_dy, applied_dyaw
+        return apply_dx, apply_dy, apply_dyaw
 
-    def mark_robot_footprint(self, rx_map: float, ry_map: float) -> None:
-        """Mark unseen cells under the robot footprint as free without erasing nearby walls."""
-        r = self.robot_clear_radius
-        self._ensure_bounds(rx_map - r, rx_map + r, ry_map - r, ry_map + r)
-        cx = int(math.floor((rx_map - self.origin_x) * self.inv_res))
-        cy = int(math.floor((ry_map - self.origin_y) * self.inv_res))
+    # ------------------------------------------------------------------
+    # Backend: Submap Pyramid Loop-Closure & Pose-Graph Optimization
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _search_field_se2(
+        bx: np.ndarray,
+        by: np.ndarray,
+        seed_x: float,
+        seed_y: float,
+        seed_yaw: float,
+        field: np.ndarray,
+        ox0: float,
+        oy0: float,
+        res: float,
+        xy_radius_m: float,
+        xy_step_m: float,
+        yaw_max_deg: float,
+        yaw_step_deg: float,
+        prior_xy: float,
+        prior_yaw_deg: float,
+    ) -> Tuple[float, float, float, float, np.ndarray, np.ndarray]:
+        h, w = field.shape
+        inv_res = 1.0 / res
+        n_xy = max(1, int(round(xy_radius_m / xy_step_m)))
+        offs_m = np.arange(-n_xy, n_xy + 1, dtype=np.float32) * float(xy_step_m)
+        sy_m, sx_m = np.meshgrid(offs_m, offs_m, indexing='ij')
+        dx_vec = sx_m.ravel()
+        dy_vec = sy_m.ravel()
+        sx_cells = np.round(dx_vec * inv_res).astype(np.int32)[:, None]
+        sy_cells = np.round(dy_vec * inv_res).astype(np.int32)[:, None]
+        xy_pen = prior_xy * (dx_vec * dx_vec + dy_vec * dy_vec)
 
-        # Outer footprint disk: only initialize unseen/non-obstacle cells (never erode walls!)
-        gx = cx + self._disk_dx
-        gy = cy + self._disk_dy
-        valid = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
-        gx = gx[valid]
-        gy = gy[valid]
-        if gx.size > 0:
-            non_occ = self.log_odds[gy, gx] <= 0
-            if np.any(non_occ):
-                fgx = gx[non_occ]
-                fgy = gy[non_occ]
-                self.seen[fgy, fgx] = 1
-                self.log_odds[fgy, fgx] = np.minimum(
-                    self.log_odds[fgy, fgx], np.int16(self.free_threshold)
-                )
-            self.dirty = True
+        n_yaw = max(0, int(round(yaw_max_deg / max(0.25, yaw_step_deg))))
+        degs = np.arange(-n_yaw, n_yaw + 1, dtype=np.float64) * float(yaw_step_deg)
+        rads = np.deg2rad(degs)
 
-        # Tight torso center (r <= 0.15 m): clear only non-locked cells
-        cgx = cx + self._core_dx
-        cgy = cy + self._core_dy
-        cvalid = (cgx >= 0) & (cgx < self.width) & (cgy >= 0) & (cgy < self.height)
-        cgx = cgx[cvalid]
-        cgy = cgy[cvalid]
-        if cgx.size > 0:
-            if self.lock_confirmed_walls:
-                unlocked = self.log_odds[cgy, cgx] < self.strong_occ_threshold
-                cgx = cgx[unlocked]
-                cgy = cgy[unlocked]
-            if cgx.size > 0:
-                self.seen[cgy, cgx] = 1
-                self.log_odds[cgy, cgx] = self.log_odds_min
-                self._score_dirty = True
+        inv_n = 1.0 / float(bx.size)
+        best_pen = -1e9
+        best_raw = 0.0
+        best_x = seed_x
+        best_y = seed_y
+        best_yaw = seed_yaw
+        best_wx = bx
+        best_wy = by
+        best_mask = np.zeros(bx.size, dtype=bool)
 
+        for dyaw_rad, dyaw_deg in zip(rads, degs):
+            th = seed_yaw + float(dyaw_rad)
+            c = float(math.cos(th))
+            s = float(math.sin(th))
+            wx = seed_x + bx * c - by * s
+            wy = seed_y + bx * s + by * c
+            gx = np.floor((wx - ox0) * inv_res).astype(np.int32)
+            gy = np.floor((wy - oy0) * inv_res).astype(np.int32)
+
+            tx = gx[None, :] + sx_cells
+            ty = gy[None, :] + sy_cells
+            valid = (tx >= 0) & (tx < w) & (ty >= 0) & (ty < h)
+            tx_c = np.clip(tx, 0, w - 1)
+            ty_c = np.clip(ty, 0, h - 1)
+            vals = np.where(valid, field[ty_c, tx_c], np.float32(15.0))
+            raw_scores = np.sum(vals, axis=1, dtype=np.float32) * inv_n
+            penalized = raw_scores - xy_pen - (prior_yaw_deg * float(dyaw_deg * dyaw_deg))
+
+            idx = int(np.argmax(penalized))
+            cand_pen = float(penalized[idx])
+            if cand_pen > best_pen:
+                best_pen = cand_pen
+                best_raw = float(raw_scores[idx])
+                best_x = seed_x + float(dx_vec[idx])
+                best_y = seed_y + float(dy_vec[idx])
+                best_yaw = wrap_angle(th)
+                best_wx = wx + float(dx_vec[idx])
+                best_wy = wy + float(dy_vec[idx])
+                best_mask = valid[idx] & (vals[idx] >= 55.0)
+
+        return best_x, best_y, best_yaw, best_raw, best_wx[best_mask], best_wy[best_mask]
+
+    def _try_loop_closure(self, rx_o: float, ry_o: float, ryaw_o: float) -> bool:
+        k_idx = len(self.keyframes) - 1
+        if (
+            not self.enable_loop_closure
+            or k_idx < 25
+            or (k_idx - self._last_loop_kf) < 6
+            or (k_idx - self._last_loop_attempt_kf) < 3
+        ):
+            return False
+
+        cur_kf = self.keyframes[k_idx]
+        best_j = -1
+        best_dist = self.loop_trigger_radius_m
+        for j in range(0, k_idx - 18):
+            old_kf = self.keyframes[j]
+            if (cur_kf.cum_dist - old_kf.cum_dist) < self.loop_min_travel_m:
+                continue
+            d = math.hypot(cur_kf.x - old_kf.x, cur_kf.y - old_kf.y)
+            if d < best_dist:
+                best_dist = d
+                best_j = j
+
+        if best_j < 0:
+            return False
+
+        self._last_loop_attempt_kf = k_idx
+        t0 = time.monotonic()
+
+        # Build reference submap strictly around old visit j*
+        j0 = max(0, best_j - 10)
+        j1 = min(k_idx - 15, best_j + 11)
+        ref_built = self._build_submap_from_keyframes(
+            self.keyframes[j0:j1], pad_m=self.loop_coarse_xy_m + 0.8
+        )
+        if ref_built is None:
+            return False
+        ref_walls, ref_seen, _, ref_ox, ref_oy = ref_built
+        if int(np.count_nonzero(ref_walls)) < 60:
+            return False
+
+        # Assemble dense 3-keyframe query scan in cur_kf body frame
+        q_xs, q_ys = [], []
+        c_cur, s_cur = math.cos(cur_kf.yaw), math.sin(cur_kf.yaw)
+        for q_idx in range(max(0, k_idx - 2), k_idx + 1):
+            qkf = self.keyframes[q_idx]
+            wx, wy = self._body_to_world(qkf.occ_bx, qkf.occ_by, qkf.x, qkf.y, qkf.yaw)
+            dx = wx - cur_kf.x
+            dy = wy - cur_kf.y
+            q_xs.append(dx * c_cur + dy * s_cur)
+            q_ys.append(-dx * s_cur + dy * c_cur)
+        q_bx_all = np.concatenate(q_xs).astype(np.float32)
+        q_by_all = np.concatenate(q_ys).astype(np.float32)
+        if q_bx_all.size < 45:
+            return False
+
+        # Downsample query: 12 cm for fast coarse search, 5 cm for precision fine search
+        q_bx_coarse, q_by_coarse = self._downsample_body_points(
+            q_bx_all, q_by_all, 0.0, 0.12
+        )
+        q_bx_fine, q_by_fine = self._downsample_body_points(
+            q_bx_all, q_by_all, 0.0, 0.05
+        )
+        if q_bx_coarse.size > 180:
+            q_bx_coarse = q_bx_coarse[:: max(1, q_bx_coarse.size // 180)][:180]
+            q_by_coarse = q_by_coarse[:: max(1, q_by_coarse.size // 180)][:180]
+        if q_bx_fine.size > 380:
+            q_bx_fine = q_bx_fine[:: max(1, q_bx_fine.size // 380)][:380]
+            q_by_fine = q_by_fine[:: max(1, q_by_fine.size // 380)][:380]
+
+        # Build 3x-downsampled 15 cm coarse Gaussian basin (sigma=0.45 m, max_dist=2.1 m)
+        h_f, w_f = ref_walls.shape
+        h3, w3 = h_f // 3, w_f // 3
+        if h3 < 8 or w3 < 8:
+            return False
+        walls_3x = ref_walls[: h3 * 3, : w3 * 3].reshape(h3, 3, w3, 3).any(axis=(1, 3))
+        seen_3x = (
+            (ref_seen[: h3 * 3, : w3 * 3] > 0)
+            .reshape(h3, 3, w3, 3)
+            .any(axis=(1, 3))
+            .astype(np.uint8)
+        )
+        coarse_field = build_wall_gaussian_field(
+            walls_3x,
+            seen_3x,
+            resolution=self.resolution * 3.0,
+            sigma_m=0.45,
+            max_dist_m=2.10,
+            unseen_score=15.0,
+        )
+
+        # Stage 1: Wide coarse search (+-2.70 m, +-20 deg)
+        mid_x, mid_y, mid_yaw, _, _, _ = self._search_field_se2(
+            q_bx_coarse,
+            q_by_coarse,
+            cur_kf.x,
+            cur_kf.y,
+            cur_kf.yaw,
+            coarse_field,
+            ref_ox,
+            ref_oy,
+            res=self.resolution * 3.0,
+            xy_radius_m=self.loop_coarse_xy_m,
+            xy_step_m=self.resolution * 3.0,
+            yaw_max_deg=self.loop_coarse_yaw_deg,
+            yaw_step_deg=2.0,
+            prior_xy=0.15,
+            prior_yaw_deg=0.02,
+        )
+
+        # Stage 2: Precision fine search (+-0.35 m, +-3 deg) on 5 cm field
+        fine_field = build_wall_gaussian_field(
+            ref_walls,
+            ref_seen,
+            resolution=self.resolution,
+            sigma_m=0.09,
+            max_dist_m=0.50,
+            unseen_score=15.0,
+        )
+        opt_x, opt_y, opt_yaw, fine_score, m_wx, m_wy = self._search_field_se2(
+            q_bx_fine,
+            q_by_fine,
+            mid_x,
+            mid_y,
+            mid_yaw,
+            fine_field,
+            ref_ox,
+            ref_oy,
+            res=self.resolution,
+            xy_radius_m=0.35,
+            xy_step_m=self.resolution,
+            yaw_max_deg=3.0,
+            yaw_step_deg=0.5,
+            prior_xy=1.0,
+            prior_yaw_deg=0.15,
+        )
+
+        if fine_score < self.loop_min_score:
+            return False
+
+        # Require full 2D corner / multi-orientation wall observability so parallel
+        # featureless corridors never false-lock at an ambiguous longitudinal offset.
+        _, mu1, mu2, _ = analyze_wall_observability(m_wx, m_wy)
+        if mu1 < 16.0 or mu2 < 8.0 or mu2 < 0.12 * mu1:
+            return False
+
+        shift_xy = math.hypot(opt_x - cur_kf.x, opt_y - cur_kf.y)
+        shift_deg = math.degrees(wrap_angle(opt_yaw - cur_kf.yaw))
+
+        ref_kf = self.keyframes[best_j]
+        z_lx, z_ly, z_lt = _se2_relative(
+            ref_kf.x, ref_kf.y, ref_kf.yaw, opt_x, opt_y, opt_yaw
+        )
+        candidate_loops = self.loop_edges + [(best_j, k_idx, z_lx, z_ly, z_lt)]
+        pose_arr = np.array(
+            [[kf.x, kf.y, kf.yaw] for kf in self.keyframes], dtype=np.float64
+        )
+        solved = optimize_pose_graph_se2(
+            pose_arr, self.odom_edges, candidate_loops, iterations=5
+        )
+        if solved is None:
+            return False
+
+        self.loop_edges = candidate_loops
+        for idx, kf in enumerate(self.keyframes):
+            kf.x = float(solved[idx, 0])
+            kf.y = float(solved[idx, 1])
+            kf.yaw = float(solved[idx, 2])
+
+        latest = self.keyframes[-1]
+        self.set_map_pose_for_odom(
+            latest.x, latest.y, latest.yaw, rx_o, ry_o, ryaw_o
+        )
+        self._rebuild_global_grid_from_keyframes()
+        self._rebuild_local_submap_field()
+        self._last_loop_kf = k_idx
+        self.loop_closures += 1
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.last_loop_info = (
+            'LOOP#%d kf %d->%d (arc=%.1fm) closed shift=(%.2fm, %.1fdeg) score=%.1f [%.1f ms]'
+            % (
+                self.loop_closures,
+                k_idx,
+                best_j,
+                cur_kf.cum_dist - ref_kf.cum_dist,
+                shift_xy,
+                shift_deg,
+                fine_score,
+                elapsed_ms,
+            )
+        )
+        return True
+
+    # ------------------------------------------------------------------
+    # Main integration entry point
+    # ------------------------------------------------------------------
     def integrate_points(
         self,
         x: np.ndarray,
@@ -691,12 +1242,10 @@ class VoxelGrid2DAccumulator:
         robot_x: float,
         robot_y: float,
         robot_z: float = 0.0,
+        robot_yaw: float = 0.0,
         allow_alignment: bool = True,
     ) -> Tuple[int, int]:
-        """Align and integrate one deskewed 3D pointcloud frame (in odom coordinates).
-
-        Returns (unique_occ_cells_updated, unique_free_cells_updated).
-        """
+        """Align and integrate one deskewed 3D pointcloud frame (in odom coordinates)."""
         if x.size == 0:
             return 0, 0
 
@@ -735,107 +1284,109 @@ class VoxelGrid2DAccumulator:
             & (dist_sq <= self.max_free_range_sq)
         )
 
-        # 1. Run XY (+ micro-yaw) scan-to-map alignment BEFORE fusing this frame into the grid
-        if allow_alignment and np.any(occ_mask):
-            self._align_xy(x[occ_mask], y[occ_mask], robot_x, robot_y)
-
-        rx_map, ry_map = self._odom_to_map_point(robot_x, robot_y)
-
-        any_mask = occ_mask | free_mask
-        if not np.any(any_mask):
-            self.mark_robot_footprint(rx_map, ry_map)
-            return 0, 0
-
-        used_x, used_y = self._odom_to_map_xy(x[any_mask], y[any_mask])
-        self._ensure_bounds(
-            min(float(used_x.min()), rx_map - self.robot_clear_radius),
-            max(float(used_x.max()), rx_map + self.robot_clear_radius),
-            min(float(used_y.min()), ry_map - self.robot_clear_radius),
-            max(float(used_y.max()), ry_map + self.robot_clear_radius),
+        occ_bx, occ_by = self._downsample_body_points(
+            dx[occ_mask], dy[occ_mask], robot_yaw, self.resolution
+        )
+        free_bx, free_by = self._downsample_body_points(
+            dx[free_mask], dy[free_mask], robot_yaw, self.resolution
         )
 
-        occ_count = 0
-        free_count = 0
-        uniq_occ = np.empty(0, dtype=np.int64)
+        pred_x, pred_y, pred_yaw = self.odom_to_map_pose(robot_x, robot_y, robot_yaw)
 
-        lo_flat = self.log_odds.ravel()
-        seen_flat = self.seen.ravel()
+        # 1. Local sliding-window submap SE(2) alignment (prevents wall smearing & drift)
+        if allow_alignment and occ_bx.size >= self.match_min_scan_cells:
+            adx, ady, adyaw = self._align_to_local_submap(
+                occ_bx, occ_by, pred_x, pred_y, pred_yaw
+            )
+            if adx != 0.0 or ady != 0.0 or adyaw != 0.0:
+                pred_x += adx
+                pred_y += ady
+                pred_yaw = wrap_angle(pred_yaw + adyaw)
+                self.set_map_pose_for_odom(
+                    pred_x, pred_y, pred_yaw, robot_x, robot_y, robot_yaw
+                )
 
-        # 2. Integrate obstacle evidence (+L_occ per unique cell hit this frame)
-        if np.any(occ_mask):
-            ox_map, oy_map = self._odom_to_map_xy(x[occ_mask], y[occ_mask])
-            gx = np.floor((ox_map - self.origin_x) * self.inv_res).astype(np.int64)
-            gy = np.floor((oy_map - self.origin_y) * self.inv_res).astype(np.int64)
-            inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
-            if np.any(inb):
-                flat = gy[inb] * self.width + gx[inb]
-                uniq_occ = np.unique(flat)
-                lo_flat[uniq_occ] = np.minimum(
-                    lo_flat[uniq_occ].astype(np.int32) + self.log_odds_occ,
-                    self.log_odds_max,
-                ).astype(np.int16)
-                seen_flat[uniq_occ] = 1
-                occ_count = int(uniq_occ.size)
-                self._score_dirty = True
+        if occ_bx.size == 0 and free_bx.size == 0:
+            self.mark_robot_footprint(pred_x, pred_y)
+            return 0, 0
 
-        # 3. Integrate direct 3D ground evidence (-L_free, clears ghost/smeared cells)
-        if np.any(free_mask):
-            fx_map, fy_map = self._odom_to_map_xy(x[free_mask], y[free_mask])
-            gx = np.floor((fx_map - self.origin_x) * self.inv_res).astype(np.int64)
-            gy = np.floor((fy_map - self.origin_y) * self.inv_res).astype(np.int64)
-            inb = (gx >= 0) & (gx < self.width) & (gy >= 0) & (gy < self.height)
-            if np.any(inb):
-                flat = gy[inb] * self.width + gx[inb]
-                uniq_free = np.unique(flat)
-                if uniq_occ.size > 0:
-                    uniq_free = uniq_free[
-                        np.isin(uniq_free, uniq_occ, assume_unique=True, invert=True)
-                    ]
-                if uniq_free.size > 0:
-                    cur_lo = lo_flat[uniq_free]
-                    # Never let ground hits erase locked confirmed walls (protects against
-                    # L2 rear body occlusion when turning around next to a wall).
-                    if self.lock_confirmed_walls:
-                        unlocked = cur_lo < self.strong_occ_threshold
-                        uniq_free = uniq_free[unlocked]
-                        cur_lo = cur_lo[unlocked]
-                    # Also never erode any existing obstacle (lo > 0) within close range
-                    # where downward-tilted L2 rays graze wall bases.
-                    if uniq_free.size > 0 and self.free_erode_min_range_sq > 0.0:
-                        ux = (
-                            (uniq_free % self.width).astype(np.float32) * self.resolution
-                            + self.origin_x
-                            + 0.5 * self.resolution
-                        )
-                        uy = (
-                            (uniq_free // self.width).astype(np.float32) * self.resolution
-                            + self.origin_y
-                            + 0.5 * self.resolution
-                        )
-                        cell_dsq = (ux - rx_map) ** 2 + (uy - ry_map) ** 2
-                        can_update = (cur_lo <= 0) | (cell_dsq >= self.free_erode_min_range_sq)
-                        uniq_free = uniq_free[can_update]
-                if uniq_free.size > 0:
-                    prev_occ = lo_flat[uniq_free] >= self.occ_threshold
-                    lo_flat[uniq_free] = np.maximum(
-                        lo_flat[uniq_free].astype(np.int32) - self.log_odds_free,
-                        self.log_odds_min,
-                    ).astype(np.int16)
-                    seen_flat[uniq_free] = 1
-                    if np.any(prev_occ & (lo_flat[uniq_free] < self.occ_threshold)):
-                        self._score_dirty = True
-                    free_count = int(uniq_free.size)
+        ox_map, oy_map = self._body_to_world(occ_bx, occ_by, pred_x, pred_y, pred_yaw)
+        fx_map, fy_map = self._body_to_world(free_bx, free_by, pred_x, pred_y, pred_yaw)
 
-        self.mark_robot_footprint(rx_map, ry_map)
+        min_x = pred_x - self.robot_clear_radius
+        max_x = pred_x + self.robot_clear_radius
+        min_y = pred_y - self.robot_clear_radius
+        max_y = pred_y + self.robot_clear_radius
+        if ox_map.size > 0:
+            min_x = min(min_x, float(ox_map.min()))
+            max_x = max(max_x, float(ox_map.max()))
+            min_y = min(min_y, float(oy_map.min()))
+            max_y = max(max_y, float(oy_map.max()))
+        if fx_map.size > 0:
+            min_x = min(min_x, float(fx_map.min()))
+            max_x = max(max_x, float(fx_map.max()))
+            min_y = min(min_y, float(fy_map.min()))
+            max_y = max(max_y, float(fy_map.max()))
+        self._ensure_bounds(min_x, max_x, min_y, max_y)
+
+        # 2. Live incremental grid update
+        occ_cnt, free_cnt = self._rasterize_world_scan_into_arrays(
+            self.log_odds,
+            self.seen,
+            self.origin_x,
+            self.origin_y,
+            pred_x,
+            pred_y,
+            ox_map,
+            oy_map,
+            fx_map,
+            fy_map,
+            self.log_odds_occ,
+            self.log_odds_free,
+        )
+
+        # 3. Keyframe creation, local submap refresh, and loop-closure check
+        need_kf = False
+        cum_dist = 0.0
+        if not self.keyframes:
+            need_kf = occ_bx.size >= 8 or free_bx.size >= 20
+        elif len(self.keyframes) < self.max_keyframes:
+            prev_kf = self.keyframes[-1]
+            d_move = math.hypot(pred_x - prev_kf.x, pred_y - prev_kf.y)
+            d_turn = abs(wrap_angle(pred_yaw - prev_kf.yaw))
+            if d_move >= self.keyframe_dist_m or d_turn >= self.keyframe_yaw_rad:
+                need_kf = True
+                cum_dist = prev_kf.cum_dist + d_move
+
+        if need_kf:
+            new_kf = Keyframe2D(
+                x=pred_x,
+                y=pred_y,
+                yaw=pred_yaw,
+                cum_dist=cum_dist,
+                occ_bx=occ_bx.copy(),
+                occ_by=occ_by.copy(),
+                free_bx=free_bx.copy(),
+                free_by=free_by.copy(),
+            )
+            if self.keyframes:
+                prev_kf = self.keyframes[-1]
+                z_ox, z_oy, z_ot = _se2_relative(
+                    prev_kf.x, prev_kf.y, prev_kf.yaw, new_kf.x, new_kf.y, new_kf.yaw
+                )
+                self.odom_edges.append(
+                    (len(self.keyframes) - 1, len(self.keyframes), z_ox, z_oy, z_ot)
+                )
+            self.keyframes.append(new_kf)
+            if not self._try_loop_closure(robot_x, robot_y, robot_yaw):
+                self._rebuild_local_submap_field()
+
         self.frame_count += 1
         self.dirty = True
-        return occ_count, free_count
+        return occ_cnt, free_cnt
 
     def build_occupancy_grid(self) -> Optional[Tuple[np.ndarray, float, float]]:
-        """Generate a clean, tightly-cropped int8 occupancy grid (-1, 0, 100).
-
-        Returns (grid_2d_int8, cropped_origin_x, cropped_origin_y), or None if empty.
-        """
+        """Generate a clean, cropped int8 occupancy grid (-1, 0, 100) with explore padding."""
         if not self.initialized or self.log_odds is None or self.seen is None:
             return None
 
@@ -858,23 +1409,19 @@ class VoxelGrid2DAccumulator:
         occ = lo_sub >= self.occ_threshold
         occ_strong = lo_sub >= self.strong_occ_threshold
 
-        # 1. Remove isolated/pepper obstacle speckles while keeping walls and strong poles
         if self.min_occ_neighbors > 0:
             nb = _neighbor_sum_3x3(occ)
             occ_clean = (occ & (nb >= self.min_occ_neighbors)) | occ_strong
         else:
             occ_clean = occ
 
-        # 2. Bridge 1-pixel hairline wall gaps between opposite occupied cells
         if self.close_wall_gaps:
             occ_clean = occ_clean | _opposite_pair_bridge(occ_clean)
 
-        # 3. Clean free space: require >= 2 free neighbors to remove floating white islands
         free_raw = seen_sub & (lo_sub <= self.free_threshold) & (~occ_clean)
         nb_free_raw = _neighbor_sum_3x3(free_raw)
         free_clean = free_raw & (nb_free_raw >= 2)
 
-        # 4. Gentle unknown hole filling inside connected free floor (never overwrites walls)
         for _ in range(self.free_fill_iters):
             unknown = (~free_clean) & (~occ_clean)
             nb_free = _neighbor_sum_3x3(free_clean)
@@ -893,7 +1440,7 @@ class VoxelGrid2DAccumulator:
 
 
 # ---------------------------------------------------------------------------
-# PointCloud2 fast NumPy parser
+# PointCloud2 fast NumPy parser (shared with voxel_localizer)
 # ---------------------------------------------------------------------------
 
 def extract_xyz_from_pointcloud2(
@@ -945,7 +1492,7 @@ def extract_xyz_from_pointcloud2(
 if _ROS_AVAILABLE:
 
     class VoxelGridMapperNode(Node):
-        """ROS 2 node accumulating /utlidar/cloud_deskewed into /map with XY alignment."""
+        """ROS 2 node running 3D Keyframe Submap + Pose-Graph Loop-Closure SLAM."""
 
         def __init__(self) -> None:
             super().__init__('voxel_grid_mapper')
@@ -960,9 +1507,10 @@ if _ROS_AVAILABLE:
             self.declare_parameter('tf_future_offset_sec', 0.10)
 
             self.declare_parameter('resolution', 0.05)
-            self.declare_parameter('initial_size_m', 24.0)
+            self.declare_parameter('initial_size_m', 32.0)
             self.declare_parameter('expand_step_m', 12.0)
             self.declare_parameter('max_grid_cells', 4000)
+            self.declare_parameter('crop_padding_cells', 80)
 
             self.declare_parameter('obstacle_min_z', 0.18)
             self.declare_parameter('obstacle_max_z', 1.35)
@@ -990,20 +1538,32 @@ if _ROS_AVAILABLE:
 
             self.declare_parameter('enable_xy_alignment', True)
             self.declare_parameter('normal_only_alignment', True)
-            self.declare_parameter('max_xy_corr_m', 0.45)
-            self.declare_parameter('enable_yaw_alignment', False)
-            self.declare_parameter('max_yaw_corr_deg', 2.0)
-            self.declare_parameter('match_search_cells', 8)
-            self.declare_parameter('match_yaw_deg', 0.8)
-            self.declare_parameter('match_yaw_step_deg', 0.4)
-            self.declare_parameter('match_prior_weight', 0.018)
-            self.declare_parameter('match_yaw_prior_weight', 0.25)
+            self.declare_parameter('enable_yaw_alignment', True)
+            self.declare_parameter('enable_loop_closure', True)
+            self.declare_parameter('keyframe_dist_m', 0.30)
+            self.declare_parameter('keyframe_yaw_deg', 8.0)
+            self.declare_parameter('local_submap_keyframes', 32)
+            self.declare_parameter('max_keyframes', 800)
+            self.declare_parameter('loop_min_travel_m', 12.0)
+            self.declare_parameter('loop_trigger_radius_m', 6.0)
+            self.declare_parameter('loop_coarse_xy_m', 3.00)
+            self.declare_parameter('loop_coarse_yaw_deg', 22.0)
+            self.declare_parameter('loop_min_score', 53.0)
+
+            self.declare_parameter('match_search_cells', 5)
+            self.declare_parameter('match_yaw_deg', 1.5)
+            self.declare_parameter('match_yaw_step_deg', 0.5)
+            # Legacy compatibility parameters
+            self.declare_parameter('max_xy_corr_m', 50.0)
+            self.declare_parameter('max_yaw_corr_deg', 180.0)
+            self.declare_parameter('match_prior_weight', 80.0)
+            self.declare_parameter('match_yaw_prior_weight', 1.0)
             self.declare_parameter('match_min_overlap', 0.25)
-            self.declare_parameter('match_min_gain', 0.15)
+            self.declare_parameter('match_min_gain', 1.0)
             self.declare_parameter('match_max_step_cells', 2)
 
             self.declare_parameter('publish_rate_hz', 1.0)
-            self.declare_parameter('stationary_max_frames', 12)
+            self.declare_parameter('stationary_max_frames', 10)
             self.declare_parameter('stationary_move_thresh_m', 0.05)
             self.declare_parameter('stationary_yaw_thresh_rad', 0.05)
 
@@ -1038,6 +1598,7 @@ if _ROS_AVAILABLE:
                 initial_size_m=float(self.get_parameter('initial_size_m').value),
                 expand_step_m=float(self.get_parameter('expand_step_m').value),
                 max_grid_cells=int(self.get_parameter('max_grid_cells').value),
+                crop_padding_cells=int(self.get_parameter('crop_padding_cells').value),
                 obstacle_min_z=float(self.get_parameter('obstacle_min_z').value),
                 obstacle_max_z=float(self.get_parameter('obstacle_max_z').value),
                 ground_min_z=float(self.get_parameter('ground_min_z').value),
@@ -1061,17 +1622,20 @@ if _ROS_AVAILABLE:
                 free_erode_min_range=float(self.get_parameter('free_erode_min_range').value),
                 enable_xy_alignment=bool(self.get_parameter('enable_xy_alignment').value),
                 normal_only_alignment=bool(self.get_parameter('normal_only_alignment').value),
-                max_xy_corr_m=float(self.get_parameter('max_xy_corr_m').value),
                 enable_yaw_alignment=bool(self.get_parameter('enable_yaw_alignment').value),
-                max_yaw_corr_deg=float(self.get_parameter('max_yaw_corr_deg').value),
+                enable_loop_closure=bool(self.get_parameter('enable_loop_closure').value),
+                keyframe_dist_m=float(self.get_parameter('keyframe_dist_m').value),
+                keyframe_yaw_deg=float(self.get_parameter('keyframe_yaw_deg').value),
+                local_submap_keyframes=int(self.get_parameter('local_submap_keyframes').value),
+                max_keyframes=int(self.get_parameter('max_keyframes').value),
+                loop_min_travel_m=float(self.get_parameter('loop_min_travel_m').value),
+                loop_trigger_radius_m=float(self.get_parameter('loop_trigger_radius_m').value),
+                loop_coarse_xy_m=float(self.get_parameter('loop_coarse_xy_m').value),
+                loop_coarse_yaw_deg=float(self.get_parameter('loop_coarse_yaw_deg').value),
+                loop_min_score=float(self.get_parameter('loop_min_score').value),
                 match_search_cells=int(self.get_parameter('match_search_cells').value),
                 match_yaw_deg=float(self.get_parameter('match_yaw_deg').value),
                 match_yaw_step_deg=float(self.get_parameter('match_yaw_step_deg').value),
-                match_prior_weight=float(self.get_parameter('match_prior_weight').value),
-                match_yaw_prior_weight=float(self.get_parameter('match_yaw_prior_weight').value),
-                match_min_overlap=float(self.get_parameter('match_min_overlap').value),
-                match_min_gain=float(self.get_parameter('match_min_gain').value),
-                match_max_step_cells=int(self.get_parameter('match_max_step_cells').value),
             )
 
             self._lock = threading.Lock()
@@ -1088,11 +1652,10 @@ if _ROS_AVAILABLE:
             self._pose_warn_mono: float = 0.0
             self._last_log_mono: float = 0.0
 
-            # Dynamic map -> odom TF broadcaster
             self._tf_broadcaster = None
             if self.publish_tf and self.map_frame != self.odom_frame:
                 self._tf_broadcaster = TransformBroadcaster(self)
-                self._broadcast_map_odom_tf(0.0, 0.0)
+                self._broadcast_map_odom_tf(0.0, 0.0, 0.0)
                 tf_hz = max(5.0, float(self.get_parameter('tf_publish_rate_hz').value))
                 self.tf_timer = self.create_timer(1.0 / tf_hz, self._on_tf_timer)
 
@@ -1121,22 +1684,14 @@ if _ROS_AVAILABLE:
             self.publish_timer = self.create_timer(1.0 / pub_hz, self._on_publish_timer)
 
             self.get_logger().info(
-                'voxel_grid_mapper v2.2 ready: cloud=%s pose=%s -> %s '
-                '(res=%.2fm, occ_z=[%.2f,%.2f], ground_z=[%.2f,%.2f], '
-                'xy_align=%s, normal_proj=%s, yaw_align=%s, max_xy=%.2fm)'
+                'voxel_grid_mapper v3.0 (submap + pose-graph loop closure) ready: '
+                'cloud=%s pose=%s -> %s (local_kfs=%d, loop_closure=%s)'
                 % (
                     cloud_topic,
                     pose_topic,
                     map_topic,
-                    self.acc.resolution,
-                    self.acc.obstacle_min_z,
-                    self.acc.obstacle_max_z,
-                    self.acc.ground_min_z,
-                    self.acc.ground_max_z,
-                    self.acc.enable_xy_alignment,
-                    self.acc.normal_only_alignment,
-                    self.acc.enable_yaw_alignment,
-                    self.acc.max_xy_corr_m,
+                    self.acc.local_submap_keyframes,
+                    self.acc.enable_loop_closure,
                 )
             )
 
@@ -1198,12 +1753,7 @@ if _ROS_AVAILABLE:
 
                 rx, ry, rz, ryaw = self._rx, self._ry, self._rz, self._ryaw
                 moved = math.hypot(rx - self._anchor_x, ry - self._anchor_y)
-                dyaw = abs(
-                    math.atan2(
-                        math.sin(ryaw - self._anchor_yaw),
-                        math.cos(ryaw - self._anchor_yaw),
-                    )
-                )
+                dyaw = abs(wrap_angle(ryaw - self._anchor_yaw))
                 is_moving = (
                     moved >= self.stationary_move_thresh
                     or dyaw >= self.stationary_yaw_thresh
@@ -1223,20 +1773,27 @@ if _ROS_AVAILABLE:
                 return
             x, y, z = xyz
 
+            loop_log = ''
             with self._lock:
                 prev_cx, prev_cy, prev_ct = (
                     self.acc.corr_x,
                     self.acc.corr_y,
                     self.acc.corr_theta,
                 )
+                prev_loops = self.acc.loop_closures
                 self.acc.integrate_points(
-                    x, y, z, rx, ry, rz, allow_alignment=True
+                    x, y, z, rx, ry, rz, ryaw, allow_alignment=True
                 )
                 new_cx, new_cy, new_ct = (
                     self.acc.corr_x,
                     self.acc.corr_y,
                     self.acc.corr_theta,
                 )
+                if self.acc.loop_closures > prev_loops:
+                    loop_log = self.acc.last_loop_info
+
+            if loop_log:
+                self.get_logger().info(loop_log)
 
             if new_cx != prev_cx or new_cy != prev_cy or new_ct != prev_ct:
                 self._broadcast_map_odom_tf(new_cx, new_cy, new_ct)
@@ -1249,8 +1806,9 @@ if _ROS_AVAILABLE:
                 built = self.acc.build_occupancy_grid()
                 self.acc.dirty = False
                 frames = self.acc.frame_count
+                kfs = len(self.acc.keyframes)
+                loops = self.acc.loop_closures
                 cx, cy, ct = self.acc.corr_x, self.acc.corr_y, self.acc.corr_theta
-                align_n = self.acc.align_updates
 
             if built is None:
                 return
@@ -1288,17 +1846,18 @@ if _ROS_AVAILABLE:
                 occ_cells = int(np.count_nonzero(grid == 100))
                 self.get_logger().info(
                     'Published /map %dx%d (free=%.1f m^2, occ=%d cells, frames=%d, '
-                    'lio_corr=(%.2f,%.2f,%.1fdeg) [%d], build=%.1f ms)'
+                    'kfs=%d, loops=%d, slam_corr=(%.2f,%.2f,%.1fdeg), build=%.1f ms)'
                     % (
                         width,
                         height,
                         free_m2,
                         occ_cells,
                         frames,
+                        kfs,
+                        loops,
                         cx,
                         cy,
                         math.degrees(ct),
-                        align_n,
                         elapsed_ms,
                     )
                 )
