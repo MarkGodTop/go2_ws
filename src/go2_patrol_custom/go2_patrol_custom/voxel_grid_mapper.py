@@ -6,19 +6,22 @@ and 6-DOF LIO poses (/utlidar/robot_pose) directly in the gravity-aligned odom
 frame, producing a clean, closed-loop 2D /map (nav_msgs/OccupancyGrid) and
 smooth map -> odom TF for Nav2 and Web click-to-map.
 
-Architecture (v3.0):
+Architecture (v3.1):
 1. 3D Z-Slice Filtering: separates vertical obstacle structures [0.18, 1.35] m
    from true ground hits [-0.25, 0.03] m with a 15 cm baseboard deadband and
    rear-occlusion wall locking (prevents wall erasure when turning near walls).
-2. Local Sliding-Window Submap Frontend (zero wall smearing & zero corridor slide):
-   matches each incoming scan in full SE(2) (XY + fine yaw) against a continuous
-   Gaussian likelihood field built from ONLY the most recent ~32 keyframes, with
-   unseen-neutral scoring and 2D linear wall-normal PCA observability projection.
-3. SE(2) Pose-Graph Loop-Closure Backend (straightens large 400+ m^2 loops):
-   records compact body-frame keyframes every ~0.30 m / 8 deg, detects revisited
-   areas via 2-stage coarse-to-fine pyramid submap registration (+-2.7 m, +-20 deg)
-   gated by 2D corner observability, solves motion-weighted SE(2) Gauss-Newton
-   pose-graph optimization, and re-rasterizes the global grid cleanly in ~20 ms.
+2. Dense Multi-Frame Keyframe Accumulation (lossless rebuild after loop closure):
+   accumulates ALL non-repetitive L2 scans (~15-25 frames) between consecutive
+   keyframes (~0.50 m / 15 deg) with per-cell log-odds weights in the keyframe's
+   body frame so global grid replay preserves 100% of mapped walls & free floor.
+3. Local Sliding-Window Submap Frontend (zero wall smearing & zero corridor slide):
+   matches each incoming scan in full SE(2) (XY + fine yaw) against a dense
+   Gaussian likelihood field built from the most recent ~24 multi-frame keyframes,
+   with unseen-neutral scoring and 2D linear wall-normal PCA observability.
+4. Non-Blocking Async SE(2) Pose-Graph Loop-Closure Backend:
+   runs 2-stage coarse-to-fine pyramid submap registration (+-3.0 m, +-22 deg),
+   motion-weighted SE(2) Gauss-Newton optimization, and global grid rebuild in a
+   background worker thread outside the main lock so map -> odom TF never stalls.
 """
 
 from __future__ import annotations
@@ -203,8 +206,11 @@ class Keyframe2D:
     cum_dist: float
     occ_bx: np.ndarray
     occ_by: np.ndarray
+    occ_w: np.ndarray
     free_bx: np.ndarray
     free_by: np.ndarray
+    free_w: np.ndarray
+    n_frames: int = 1
 
 
 def _se2_relative(
@@ -239,7 +245,7 @@ def optimize_pose_graph_se2(
         w_th = 1.0 / (0.0002 + 0.08 * a_step * a_step)
         weighted_edges.append((a, b, mx, my, mt, w_xy, w_th))
     for a, b, mx, my, mt in loop_edges:
-        weighted_edges.append((a, b, mx, my, mt, 1800.0, 7200.0))
+        weighted_edges.append((a, b, mx, my, mt, 2500.0, 10000.0))
 
     for _ in range(max(1, int(iterations))):
         h_mat = np.eye(dim, dtype=np.float64) * 1e-3
@@ -335,15 +341,15 @@ class VoxelGrid2DAccumulator:
         enable_xy_alignment: bool = True,
         normal_only_alignment: bool = True,
         enable_loop_closure: bool = True,
-        keyframe_dist_m: float = 0.25,
-        keyframe_yaw_deg: float = 8.0,
-        local_submap_keyframes: int = 36,
+        keyframe_dist_m: float = 0.50,
+        keyframe_yaw_deg: float = 15.0,
+        local_submap_keyframes: int = 24,
         max_keyframes: int = 800,
         loop_min_travel_m: float = 12.0,
         loop_trigger_radius_m: float = 6.0,
         loop_coarse_xy_m: float = 3.00,
         loop_coarse_yaw_deg: float = 22.0,
-        loop_min_score: float = 40.0,
+        loop_min_score: float = 45.0,
         # Kept for backward parameter compatibility
         max_xy_corr_m: float = 50.0,
         enable_yaw_alignment: bool = True,
@@ -463,6 +469,19 @@ class VoxelGrid2DAccumulator:
         self.loop_edges: List[Tuple[int, int, float, float, float]] = []
         self._last_loop_kf: int = -100
         self._last_loop_attempt_kf: int = -100
+        self._pending_loop_kf_idx: int = -1
+
+        # Dense multi-frame local accumulator for the currently open active keyframe
+        max_act_r = (
+            max(float(max_occ_range), float(max_free_range))
+            + self.keyframe_dist_m
+            + 1.5
+        )
+        self._act_half: int = int(math.ceil(max_act_r * self.inv_res))
+        act_dim = 2 * self._act_half + 1
+        self._act_occ: np.ndarray = np.zeros((act_dim, act_dim), dtype=np.int16)
+        self._act_free: np.ndarray = np.zeros((act_dim, act_dim), dtype=np.int16)
+        self._act_frames: int = 0
 
         self.z_ref: Optional[float] = None
         self.frame_count: int = 0
@@ -656,6 +675,98 @@ class VoxelGrid2DAccumulator:
         )
         self.dirty = True
 
+    def _accumulate_frame_into_active_buffer(
+        self,
+        kf: Keyframe2D,
+        ox_map: np.ndarray,
+        oy_map: np.ndarray,
+        fx_map: np.ndarray,
+        fy_map: np.ndarray,
+    ) -> None:
+        """Accumulate one aligned map-frame scan into the active keyframe's dense body grid."""
+        c = float(math.cos(kf.yaw))
+        s = float(math.sin(kf.yaw))
+        dim = self._act_occ.shape[0]
+        half = self._act_half
+        occ_flat_set = np.empty(0, dtype=np.int64)
+
+        if ox_map.size > 0:
+            dx = ox_map - kf.x
+            dy = oy_map - kf.y
+            bx = dx * c + dy * s
+            by = -dx * s + dy * c
+            gx = np.floor(bx * self.inv_res).astype(np.int64) + half
+            gy = np.floor(by * self.inv_res).astype(np.int64) + half
+            inb = (gx >= 0) & (gx < dim) & (gy >= 0) & (gy < dim)
+            if np.any(inb):
+                occ_flat_set = np.unique(gy[inb] * dim + gx[inb])
+                occ_flat = self._act_occ.ravel()
+                occ_flat[occ_flat_set] = np.minimum(
+                    occ_flat[occ_flat_set].astype(np.int32) + self.log_odds_occ,
+                    self.log_odds_max,
+                ).astype(np.int16)
+
+        if fx_map.size > 0:
+            dx = fx_map - kf.x
+            dy = fy_map - kf.y
+            bx = dx * c + dy * s
+            by = -dx * s + dy * c
+            gx = np.floor(bx * self.inv_res).astype(np.int64) + half
+            gy = np.floor(by * self.inv_res).astype(np.int64) + half
+            inb = (gx >= 0) & (gx < dim) & (gy >= 0) & (gy < dim)
+            if np.any(inb):
+                free_flat_set = np.unique(gy[inb] * dim + gx[inb])
+                if occ_flat_set.size > 0:
+                    free_flat_set = free_flat_set[
+                        np.isin(
+                            free_flat_set, occ_flat_set, assume_unique=True, invert=True
+                        )
+                    ]
+                if free_flat_set.size > 0:
+                    free_flat = self._act_free.ravel()
+                    free_cap = abs(self.log_odds_min)
+                    free_flat[free_flat_set] = np.minimum(
+                        free_flat[free_flat_set].astype(np.int32) + self.log_odds_free,
+                        free_cap,
+                    ).astype(np.int16)
+
+        self._act_frames += 1
+
+    def _flush_active_buffer_to_kf(self, kf: Keyframe2D) -> None:
+        """Extract dense weighted obstacle & ground cells from the active buffer into kf."""
+        half = self._act_half
+        occ_arr = self._act_occ
+        free_arr = self._act_free
+
+        # Preserve all confirmed walls (>= occ_threshold) and uncontradicted distant
+        # single-hit walls; suppress only unconfirmed 1-hit ghosts overridden by ground.
+        occ_keep = (occ_arr >= self.occ_threshold) | (
+            (occ_arr > 0) & (free_arr < occ_arr)
+        )
+        free_keep = (free_arr > 0) & (~occ_keep)
+
+        oy, ox = np.nonzero(occ_keep)
+        if ox.size > 0:
+            kf.occ_bx = ((ox - half).astype(np.float32) + 0.5) * self.resolution
+            kf.occ_by = ((oy - half).astype(np.float32) + 0.5) * self.resolution
+            kf.occ_w = occ_arr[oy, ox].copy()
+        else:
+            kf.occ_bx = np.empty(0, dtype=np.float32)
+            kf.occ_by = np.empty(0, dtype=np.float32)
+            kf.occ_w = np.empty(0, dtype=np.int16)
+
+        fy, fx = np.nonzero(free_keep)
+        if fx.size > 0:
+            kf.free_bx = ((fx - half).astype(np.float32) + 0.5) * self.resolution
+            kf.free_by = ((fy - half).astype(np.float32) + 0.5) * self.resolution
+            kf.free_w = free_arr[fy, fx].copy()
+        else:
+            kf.free_bx = np.empty(0, dtype=np.float32)
+            kf.free_by = np.empty(0, dtype=np.float32)
+            kf.free_w = np.empty(0, dtype=np.int16)
+
+        kf.n_frames = max(1, int(self._act_frames))
+
     def _rasterize_world_scan_into_arrays(
         self,
         lo: np.ndarray,
@@ -670,6 +781,8 @@ class VoxelGrid2DAccumulator:
         fy_map: np.ndarray,
         l_occ: int,
         l_free: int,
+        occ_w: Optional[np.ndarray] = None,
+        free_w: Optional[np.ndarray] = None,
     ) -> Tuple[int, int]:
         h, w = lo.shape
         lo_flat = lo.ravel()
@@ -683,9 +796,23 @@ class VoxelGrid2DAccumulator:
             gy = np.floor((oy_map - origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
             if np.any(inb):
-                uniq_occ = np.unique(gy[inb] * w + gx[inb])
+                flat_idx = gy[inb] * w + gx[inb]
+                if occ_w is not None:
+                    w_inb = occ_w[inb].astype(np.int32)
+                    order = np.argsort(flat_idx)
+                    s_idx = flat_idx[order]
+                    s_w = w_inb[order]
+                    change = np.empty(s_idx.size, dtype=bool)
+                    change[0] = True
+                    change[1:] = s_idx[1:] != s_idx[:-1]
+                    starts = np.flatnonzero(change)
+                    uniq_occ = s_idx[starts]
+                    cell_occ_w = np.maximum.reduceat(s_w, starts)
+                else:
+                    uniq_occ = np.unique(flat_idx)
+                    cell_occ_w = l_occ
                 lo_flat[uniq_occ] = np.minimum(
-                    lo_flat[uniq_occ].astype(np.int32) + l_occ,
+                    lo_flat[uniq_occ].astype(np.int32) + cell_occ_w,
                     self.log_odds_max,
                 ).astype(np.int16)
                 seen_flat[uniq_occ] = 1
@@ -696,17 +823,38 @@ class VoxelGrid2DAccumulator:
             gy = np.floor((fy_map - origin_y) * self.inv_res).astype(np.int64)
             inb = (gx >= 0) & (gx < w) & (gy >= 0) & (gy < h)
             if np.any(inb):
-                uniq_free = np.unique(gy[inb] * w + gx[inb])
+                flat_idx = gy[inb] * w + gx[inb]
+                if free_w is not None:
+                    w_inb = free_w[inb].astype(np.int32)
+                    order = np.argsort(flat_idx)
+                    s_idx = flat_idx[order]
+                    s_w = w_inb[order]
+                    change = np.empty(s_idx.size, dtype=bool)
+                    change[0] = True
+                    change[1:] = s_idx[1:] != s_idx[:-1]
+                    starts = np.flatnonzero(change)
+                    uniq_free = s_idx[starts]
+                    cell_free_w = np.maximum.reduceat(s_w, starts)
+                else:
+                    uniq_free = np.unique(flat_idx)
+                    cell_free_w = None
+
                 if uniq_occ.size > 0:
-                    uniq_free = uniq_free[
-                        np.isin(uniq_free, uniq_occ, assume_unique=True, invert=True)
-                    ]
+                    keep = np.isin(
+                        uniq_free, uniq_occ, assume_unique=True, invert=True
+                    )
+                    uniq_free = uniq_free[keep]
+                    if cell_free_w is not None:
+                        cell_free_w = cell_free_w[keep]
+
                 if uniq_free.size > 0:
                     cur_lo = lo_flat[uniq_free]
                     if self.lock_confirmed_walls:
                         unlocked = cur_lo < self.strong_occ_threshold
                         uniq_free = uniq_free[unlocked]
                         cur_lo = cur_lo[unlocked]
+                        if cell_free_w is not None:
+                            cell_free_w = cell_free_w[unlocked]
                     if uniq_free.size > 0 and self.free_erode_min_range_sq > 0.0:
                         ux = (
                             (uniq_free % w).astype(np.float32) * self.resolution
@@ -719,11 +867,17 @@ class VoxelGrid2DAccumulator:
                             + 0.5 * self.resolution
                         )
                         cell_dsq = (ux - rx_map) ** 2 + (uy - ry_map) ** 2
-                        can_upd = (cur_lo <= 0) | (cell_dsq >= self.free_erode_min_range_sq)
+                        can_upd = (cur_lo <= 0) | (
+                            cell_dsq >= self.free_erode_min_range_sq
+                        )
                         uniq_free = uniq_free[can_upd]
+                        if cell_free_w is not None:
+                            cell_free_w = cell_free_w[can_upd]
+
                 if uniq_free.size > 0:
+                    sub_w = cell_free_w if cell_free_w is not None else l_free
                     lo_flat[uniq_free] = np.maximum(
-                        lo_flat[uniq_free].astype(np.int32) - l_free,
+                        lo_flat[uniq_free].astype(np.int32) - sub_w,
                         self.log_odds_min,
                     ).astype(np.int16)
                     seen_flat[uniq_free] = 1
@@ -733,21 +887,36 @@ class VoxelGrid2DAccumulator:
         return occ_count, free_count
 
     def _build_submap_from_keyframes(
-        self, kfs: List[Keyframe2D], pad_m: float = 1.5
+        self,
+        kfs: List[Keyframe2D],
+        pad_m: float = 1.5,
+        poses_override: Optional[np.ndarray] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, float, float]]:
-        """Build (walls_bool, seen_u8, log_odds_i16, origin_x, origin_y) from a keyframe slice."""
+        """Build (walls_bool, seen_u8, log_odds_i16, origin_x, origin_y) from keyframes."""
         if not kfs:
             return None
 
         world_scans = []
-        min_x = min(kf.x for kf in kfs) - self.robot_clear_radius
-        max_x = max(kf.x for kf in kfs) + self.robot_clear_radius
-        min_y = min(kf.y for kf in kfs) - self.robot_clear_radius
-        max_y = max(kf.y for kf in kfs) + self.robot_clear_radius
+        if poses_override is not None:
+            min_x = float(np.min(poses_override[:, 0])) - self.robot_clear_radius
+            max_x = float(np.max(poses_override[:, 0])) + self.robot_clear_radius
+            min_y = float(np.min(poses_override[:, 1])) - self.robot_clear_radius
+            max_y = float(np.max(poses_override[:, 1])) + self.robot_clear_radius
+        else:
+            min_x = min(kf.x for kf in kfs) - self.robot_clear_radius
+            max_x = max(kf.x for kf in kfs) + self.robot_clear_radius
+            min_y = min(kf.y for kf in kfs) - self.robot_clear_radius
+            max_y = max(kf.y for kf in kfs) + self.robot_clear_radius
 
-        for kf in kfs:
-            ox, oy = self._body_to_world(kf.occ_bx, kf.occ_by, kf.x, kf.y, kf.yaw)
-            fx, fy = self._body_to_world(kf.free_bx, kf.free_by, kf.x, kf.y, kf.yaw)
+        for idx, kf in enumerate(kfs):
+            if poses_override is not None:
+                kx = float(poses_override[idx, 0])
+                ky = float(poses_override[idx, 1])
+                kyaw = float(poses_override[idx, 2])
+            else:
+                kx, ky, kyaw = kf.x, kf.y, kf.yaw
+            ox, oy = self._body_to_world(kf.occ_bx, kf.occ_by, kx, ky, kyaw)
+            fx, fy = self._body_to_world(kf.free_bx, kf.free_by, kx, ky, kyaw)
             if ox.size > 0:
                 min_x = min(min_x, float(ox.min()))
                 max_x = max(max_x, float(ox.max()))
@@ -758,7 +927,7 @@ class VoxelGrid2DAccumulator:
                 max_x = max(max_x, float(fx.max()))
                 min_y = min(min_y, float(fy.min()))
                 max_y = max(max_y, float(fy.max()))
-            world_scans.append((kf, ox, oy, fx, fy))
+            world_scans.append((kx, ky, ox, oy, kf.occ_w, fx, fy, kf.free_w))
 
         ox0 = math.floor((min_x - pad_m) * self.inv_res) * self.resolution
         oy0 = math.floor((min_y - pad_m) * self.inv_res) * self.resolution
@@ -773,42 +942,56 @@ class VoxelGrid2DAccumulator:
 
         lo = np.zeros((h, w), dtype=np.int16)
         seen = np.zeros((h, w), dtype=np.uint8)
-        l_occ_kf = max(self.log_odds_occ, 45)
-        l_free_kf = max(self.log_odds_free, 12)
 
-        for kf, ox, oy, fx, fy in world_scans:
+        for kx, ky, ox, oy, ow, fx, fy, fw in world_scans:
             self._rasterize_world_scan_into_arrays(
-                lo, seen, ox0, oy0, kf.x, kf.y, ox, oy, fx, fy, l_occ_kf, l_free_kf
+                lo,
+                seen,
+                ox0,
+                oy0,
+                kx,
+                ky,
+                ox,
+                oy,
+                fx,
+                fy,
+                self.log_odds_occ,
+                self.log_odds_free,
+                occ_w=ow if ow.size == ox.size else None,
+                free_w=fw if fw.size == fx.size else None,
             )
 
+        early_boot = len(kfs) == 1 and kfs[0].n_frames <= 3
         eff_occ_thresh = (
-            min(self.occ_threshold, l_occ_kf) if len(kfs) <= 2 else self.occ_threshold
+            min(self.occ_threshold, self.log_odds_occ)
+            if early_boot
+            else self.occ_threshold
         )
-        eff_min_nb = 1 if len(kfs) <= 2 else self.min_occ_neighbors
+        eff_min_nb = 1 if early_boot else self.min_occ_neighbors
         occ = lo >= eff_occ_thresh
         if eff_min_nb > 0:
             nb = _neighbor_sum_3x3(occ)
-            walls = (occ & (nb >= eff_min_nb)) | (
-                lo >= self.strong_occ_threshold
-            )
+            walls = (occ & (nb >= eff_min_nb)) | (lo >= self.strong_occ_threshold)
         else:
             walls = occ
         return walls, seen, lo, ox0, oy0
 
-    def _rebuild_local_submap_field(self) -> None:
-        recent = self.keyframes[-self.local_submap_keyframes :]
-        built = self._build_submap_from_keyframes(recent, pad_m=1.2)
+    def _build_local_field_from_slice(
+        self,
+        kfs: List[Keyframe2D],
+        poses_override: Optional[np.ndarray] = None,
+    ) -> Optional[Tuple[np.ndarray, float, float, int]]:
+        built = self._build_submap_from_keyframes(
+            kfs, pad_m=1.2, poses_override=poses_override
+        )
         if built is None:
-            self._local_field = None
-            self._local_wall_count = 0
-            return
+            return None
         walls, seen, _, ox0, oy0 = built
-        self._local_wall_count = int(np.count_nonzero(walls))
-        min_walls = 12 if len(recent) <= 2 else self.match_min_map_cells
-        if self._local_wall_count < min_walls:
-            self._local_field = None
-            return
-        self._local_field = build_wall_gaussian_field(
+        wall_count = int(np.count_nonzero(walls))
+        min_walls = 12 if len(kfs) <= 2 else self.match_min_map_cells
+        if wall_count < min_walls:
+            return None
+        field = build_wall_gaussian_field(
             walls,
             seen,
             resolution=self.resolution,
@@ -816,9 +999,30 @@ class VoxelGrid2DAccumulator:
             max_dist_m=0.45,
             unseen_score=22.0,
         )
+        return field, ox0, oy0, wall_count
+
+    def _rebuild_local_submap_field(self, include_active: bool = False) -> None:
+        if not self.keyframes:
+            self._local_field = None
+            self._local_wall_count = 0
+            return
+        if include_active or len(self.keyframes) == 1:
+            kfs_pool = self.keyframes
+        else:
+            # Exclude the still-open (nearly empty) trailing keyframe; use finalized ones.
+            kfs_pool = self.keyframes[:-1]
+        recent = kfs_pool[-self.local_submap_keyframes :]
+        res = self._build_local_field_from_slice(recent)
+        if res is None:
+            self._local_field = None
+            self._local_wall_count = 0
+            return
+        field, ox0, oy0, wall_count = res
+        self._local_field = field
         self._local_origin_x = ox0
         self._local_origin_y = oy0
-        self._local_h, self._local_w = self._local_field.shape
+        self._local_h, self._local_w = field.shape
+        self._local_wall_count = wall_count
 
     def _rebuild_global_grid_from_keyframes(self) -> None:
         built = self._build_submap_from_keyframes(self.keyframes, pad_m=2.0)
@@ -949,23 +1153,20 @@ class VoxelGrid2DAccumulator:
                 p2 = raw_dx * e2x + raw_dy * e2y
                 if mu2 < 6.0 or mu2 < 0.12 * mu1:
                     p2 = 0.0
-                dx_m = 0.70 * (p1 * e1x + p2 * e2x)
-                dy_m = 0.70 * (p1 * e1y + p2 * e2y)
+                dx_m = 0.60 * (p1 * e1x + p2 * e2x)
+                dy_m = 0.60 * (p1 * e1y + p2 * e2y)
             else:
-                # Curved wall or dense structured clutter without long flat planes:
-                # apply gentle isotropic tracking so walls never smear.
-                dx_m = 0.30 * raw_dx
-                dy_m = 0.30 * raw_dy
+                return 0.0, 0.0, 0.0
         else:
-            dx_m = 0.70 * raw_dx
-            dy_m = 0.70 * raw_dy
+            dx_m = 0.60 * raw_dx
+            dy_m = 0.60 * raw_dy
 
-        # Allow yaw update when linear wall features are present
-        dyaw = best_dyaw if n_lin >= 12 else 0.0
+        # Only allow yaw update when solid linear walls are observed
+        dyaw = best_dyaw if (n_lin >= 16 and mu1 >= 10.0) else 0.0
 
-        apply_dx = max(-0.10, min(0.10, dx_m))
-        apply_dy = max(-0.10, min(0.10, dy_m))
-        apply_dyaw = max(-math.radians(1.2), min(math.radians(1.2), 0.50 * dyaw))
+        apply_dx = max(-0.08, min(0.08, dx_m))
+        apply_dy = max(-0.08, min(0.08, dy_m))
+        apply_dyaw = max(-math.radians(0.8), min(math.radians(0.8), 0.45 * dyaw))
 
         if math.hypot(apply_dx, apply_dy) < 0.004 and abs(apply_dyaw) < 1e-4:
             return 0.0, 0.0, 0.0
@@ -1051,20 +1252,23 @@ class VoxelGrid2DAccumulator:
 
         return best_x, best_y, best_yaw, best_raw, best_wx[best_mask], best_wy[best_mask]
 
-    def _try_loop_closure(self, rx_o: float, ry_o: float, ryaw_o: float) -> bool:
-        k_idx = len(self.keyframes) - 1
+    def prepare_loop_closure_job(self) -> Optional[Dict]:
+        """Snapshot immutable finalized keyframes for async loop closure (< 0.5 ms under lock)."""
+        k_idx = self._pending_loop_kf_idx
+        self._pending_loop_kf_idx = -1
         if (
             not self.enable_loop_closure
-            or k_idx < 25
-            or (k_idx - self._last_loop_kf) < 6
-            or (k_idx - self._last_loop_attempt_kf) < 3
+            or k_idx < 14
+            or k_idx >= len(self.keyframes)
+            or (k_idx - self._last_loop_kf) < 4
+            or (k_idx - self._last_loop_attempt_kf) < 2
         ):
-            return False
+            return None
 
         cur_kf = self.keyframes[k_idx]
         best_j = -1
         best_dist = self.loop_trigger_radius_m
-        for j in range(0, k_idx - 18):
+        for j in range(0, k_idx - 10):
             old_kf = self.keyframes[j]
             if (cur_kf.cum_dist - old_kf.cum_dist) < self.loop_min_travel_m:
                 continue
@@ -1074,37 +1278,87 @@ class VoxelGrid2DAccumulator:
                 best_j = j
 
         if best_j < 0:
-            return False
+            return None
 
         self._last_loop_attempt_kf = k_idx
-        t0 = time.monotonic()
+        kfs_snap = list(self.keyframes[: k_idx + 1])
+        kf_poses = np.array(
+            [[kf.x, kf.y, kf.yaw] for kf in kfs_snap], dtype=np.float64
+        )
+        odom_snap = [e for e in self.odom_edges if e[0] <= k_idx and e[1] <= k_idx]
+        loop_snap = [e for e in self.loop_edges if e[0] <= k_idx and e[1] <= k_idx]
+        return {
+            'k_idx': k_idx,
+            'best_j': best_j,
+            'kfs_snapshot': kfs_snap,
+            'kf_poses': kf_poses,
+            'odom_edges': odom_snap,
+            'loop_edges': loop_snap,
+        }
 
-        # Build reference submap strictly around old visit j*
-        j0 = max(0, best_j - 10)
-        j1 = min(k_idx - 15, best_j + 11)
+    def compute_loop_closure_job(self, job: Dict) -> Dict:
+        """Run pyramid submap registration, pose-graph solve, and grid rebuild lock-free."""
+        t0 = time.monotonic()
+        k_idx: int = job['k_idx']
+        best_j: int = job['best_j']
+        kfs_snap: List[Keyframe2D] = job['kfs_snapshot']
+        kf_poses: np.ndarray = job['kf_poses']
+        odom_edges: List[Tuple[int, int, float, float, float]] = job['odom_edges']
+        loop_edges: List[Tuple[int, int, float, float, float]] = job['loop_edges']
+
+        cur_x = float(kf_poses[k_idx, 0])
+        cur_y = float(kf_poses[k_idx, 1])
+        cur_yaw = float(kf_poses[k_idx, 2])
+        cur_kf = kfs_snap[k_idx]
+        ref_kf = kfs_snap[best_j]
+
+        # Build dense reference submap strictly around old visit j*
+        j0 = max(0, best_j - 6)
+        j1 = min(k_idx - 8, max(best_j + 7, j0 + 13))
+        if j1 <= j0:
+            return {'accepted': False, 'diag': ''}
         ref_built = self._build_submap_from_keyframes(
-            self.keyframes[j0:j1], pad_m=self.loop_coarse_xy_m + 0.8
+            kfs_snap[j0:j1],
+            pad_m=self.loop_coarse_xy_m + 0.8,
+            poses_override=kf_poses[j0:j1],
         )
         if ref_built is None:
-            return False
+            return {'accepted': False, 'diag': ''}
         ref_walls, ref_seen, _, ref_ox, ref_oy = ref_built
         if int(np.count_nonzero(ref_walls)) < 60:
-            return False
+            return {'accepted': False, 'diag': ''}
 
-        # Assemble dense 3-keyframe query scan in cur_kf body frame
+        # Assemble dense 2-keyframe query scan in cur_kf body frame
         q_xs, q_ys = [], []
-        c_cur, s_cur = math.cos(cur_kf.yaw), math.sin(cur_kf.yaw)
-        for q_idx in range(max(0, k_idx - 2), k_idx + 1):
-            qkf = self.keyframes[q_idx]
-            wx, wy = self._body_to_world(qkf.occ_bx, qkf.occ_by, qkf.x, qkf.y, qkf.yaw)
-            dx = wx - cur_kf.x
-            dy = wy - cur_kf.y
+        c_cur, s_cur = math.cos(cur_yaw), math.sin(cur_yaw)
+        for q_idx in range(max(0, k_idx - 1), k_idx + 1):
+            qkf = kfs_snap[q_idx]
+            if qkf.occ_bx.size == 0:
+                continue
+            # Prefer confirmed walls (occ_w >= occ_threshold) for crisp matching
+            strong = qkf.occ_w >= self.occ_threshold
+            if int(np.count_nonzero(strong)) >= 60:
+                bx_use = qkf.occ_bx[strong]
+                by_use = qkf.occ_by[strong]
+            else:
+                bx_use = qkf.occ_bx
+                by_use = qkf.occ_by
+            qx, qy, qyaw = (
+                float(kf_poses[q_idx, 0]),
+                float(kf_poses[q_idx, 1]),
+                float(kf_poses[q_idx, 2]),
+            )
+            wx, wy = self._body_to_world(bx_use, by_use, qx, qy, qyaw)
+            dx = wx - cur_x
+            dy = wy - cur_y
             q_xs.append(dx * c_cur + dy * s_cur)
             q_ys.append(-dx * s_cur + dy * c_cur)
+        if not q_xs:
+            return {'accepted': False, 'diag': ''}
         q_bx_all = np.concatenate(q_xs).astype(np.float32)
         q_by_all = np.concatenate(q_ys).astype(np.float32)
         if q_bx_all.size < 45:
-            return False
+            return {'accepted': False, 'diag': ''}
 
         # Downsample query: 12 cm for fast coarse search, 5 cm for precision fine search
         q_bx_coarse, q_by_coarse = self._downsample_body_points(
@@ -1124,7 +1378,7 @@ class VoxelGrid2DAccumulator:
         h_f, w_f = ref_walls.shape
         h3, w3 = h_f // 3, w_f // 3
         if h3 < 8 or w3 < 8:
-            return False
+            return {'accepted': False, 'diag': ''}
         walls_3x = ref_walls[: h3 * 3, : w3 * 3].reshape(h3, 3, w3, 3).any(axis=(1, 3))
         seen_3x = (
             (ref_seen[: h3 * 3, : w3 * 3] > 0)
@@ -1141,13 +1395,13 @@ class VoxelGrid2DAccumulator:
             unseen_score=15.0,
         )
 
-        # Stage 1: Wide coarse search (+-2.70 m, +-20 deg)
+        # Stage 1: Wide coarse search (+-3.00 m, +-22 deg)
         mid_x, mid_y, mid_yaw, _, _, _ = self._search_field_se2(
             q_bx_coarse,
             q_by_coarse,
-            cur_kf.x,
-            cur_kf.y,
-            cur_kf.yaw,
+            cur_x,
+            cur_y,
+            cur_yaw,
             coarse_field,
             ref_ox,
             ref_oy,
@@ -1190,66 +1444,232 @@ class VoxelGrid2DAccumulator:
         n_hits = int(m_wx.size)
         hit_ratio = float(n_hits) / float(max(1, q_bx_fine.size))
         _, mu1, mu2, _ = analyze_wall_observability(m_wx, m_wy)
+        shift_xy = math.hypot(opt_x - cur_x, opt_y - cur_y)
+        shift_deg = math.degrees(wrap_angle(opt_yaw - cur_yaw))
+
         if (
             fine_score < self.loop_min_score
-            or n_hits < 30
-            or hit_ratio < 0.28
-            or mu1 < 10.0
-            or mu2 < 4.0
+            or n_hits < 35
+            or hit_ratio < 0.30
+            or mu1 < 12.0
+            or mu2 < 4.5
             or mu2 < 0.08 * mu1
+            or shift_xy > (self.loop_coarse_xy_m + 0.35)
+            or abs(shift_deg) > (self.loop_coarse_yaw_deg + 3.0)
         ):
-            self.last_loop_diag = (
-                'Loop cand kf %d->%d rejected: score=%.1f hits=%d (%.0f%%) mu=(%.1f,%.1f)'
-                % (k_idx, best_j, fine_score, n_hits, hit_ratio * 100.0, mu1, mu2)
+            diag = (
+                'Loop cand kf %d->%d rejected: score=%.1f hits=%d (%.0f%%) '
+                'mu=(%.1f,%.1f) shift=(%.2fm,%.1fdeg)'
+                % (
+                    k_idx,
+                    best_j,
+                    fine_score,
+                    n_hits,
+                    hit_ratio * 100.0,
+                    mu1,
+                    mu2,
+                    shift_xy,
+                    shift_deg,
+                )
             )
-            return False
+            return {'accepted': False, 'diag': diag}
 
-        shift_xy = math.hypot(opt_x - cur_kf.x, opt_y - cur_kf.y)
-        shift_deg = math.degrees(wrap_angle(opt_yaw - cur_kf.yaw))
-
-        ref_kf = self.keyframes[best_j]
+        ref_x = float(kf_poses[best_j, 0])
+        ref_y = float(kf_poses[best_j, 1])
+        ref_yaw = float(kf_poses[best_j, 2])
         z_lx, z_ly, z_lt = _se2_relative(
-            ref_kf.x, ref_kf.y, ref_kf.yaw, opt_x, opt_y, opt_yaw
+            ref_x, ref_y, ref_yaw, opt_x, opt_y, opt_yaw
         )
-        candidate_loops = self.loop_edges + [(best_j, k_idx, z_lx, z_ly, z_lt)]
-        pose_arr = np.array(
-            [[kf.x, kf.y, kf.yaw] for kf in self.keyframes], dtype=np.float64
-        )
+        candidate_loops = loop_edges + [(best_j, k_idx, z_lx, z_ly, z_lt)]
         solved = optimize_pose_graph_se2(
-            pose_arr, self.odom_edges, candidate_loops, iterations=5
+            kf_poses, odom_edges, candidate_loops, iterations=6
         )
         if solved is None:
+            return {'accepted': False, 'diag': 'Pose-graph solver failed'}
+
+        # Verify post-solve loop edge residual to reject contradictory constraints
+        rz_x, rz_y, rz_t = _se2_relative(
+            float(solved[best_j, 0]),
+            float(solved[best_j, 1]),
+            float(solved[best_j, 2]),
+            float(solved[k_idx, 0]),
+            float(solved[k_idx, 1]),
+            float(solved[k_idx, 2]),
+        )
+        res_xy = math.hypot(rz_x - z_lx, rz_y - z_ly)
+        res_deg = abs(math.degrees(wrap_angle(rz_t - z_lt)))
+        if res_xy > 0.25 or res_deg > 3.5:
+            return {
+                'accepted': False,
+                'diag': (
+                    'Loop kf %d->%d rejected after solve: residual=(%.2fm, %.1fdeg)'
+                    % (k_idx, best_j, res_xy, res_deg)
+                ),
+            }
+
+        # Rebuild global grid & local submap lock-free using dense weighted keyframes
+        rebuilt_global = self._build_submap_from_keyframes(
+            kfs_snap, pad_m=2.0, poses_override=solved
+        )
+        if rebuilt_global is None:
+            return {'accepted': False, 'diag': 'Global grid rebuild failed'}
+        _, seen_new, lo_new, ox0_new, oy0_new = rebuilt_global
+
+        recent_start = max(0, len(kfs_snap) - self.local_submap_keyframes)
+        rebuilt_local = self._build_local_field_from_slice(
+            kfs_snap[recent_start:], poses_override=solved[recent_start:]
+        )
+
+        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        return {
+            'accepted': True,
+            'k_idx': k_idx,
+            'best_j': best_j,
+            'arc_m': cur_kf.cum_dist - ref_kf.cum_dist,
+            'shift_xy': shift_xy,
+            'shift_deg': shift_deg,
+            'fine_score': fine_score,
+            'elapsed_ms': elapsed_ms,
+            'old_k_pose': (cur_x, cur_y, cur_yaw),
+            'solved': solved,
+            'loop_edges': candidate_loops,
+            'lo': lo_new,
+            'seen': seen_new,
+            'ox0': ox0_new,
+            'oy0': oy0_new,
+            'rebuilt_local': rebuilt_local,
+        }
+
+    def apply_loop_closure_result(self, res: Dict) -> bool:
+        """Apply a completed loop-closure result under lock (< 2 ms)."""
+        if not res.get('accepted', False):
+            self.last_loop_diag = str(res.get('diag', ''))
             return False
 
-        self.loop_edges = candidate_loops
-        for idx, kf in enumerate(self.keyframes):
+        k_idx: int = res['k_idx']
+        solved: np.ndarray = res['solved']
+        old_x, old_y, old_yaw = res['old_k_pose']
+        new_x = float(solved[k_idx, 0])
+        new_y = float(solved[k_idx, 1])
+        new_yaw = float(solved[k_idx, 2])
+
+        # Rigid delta T = T_new * inv(T_old) for propagating to newer keyframes & map->odom
+        d_theta = wrap_angle(new_yaw - old_yaw)
+        c_d = math.cos(d_theta)
+        s_d = math.sin(d_theta)
+
+        # 1. Update solved poses on keyframes[0..k_idx]
+        for idx in range(k_idx + 1):
+            kf = self.keyframes[idx]
             kf.x = float(solved[idx, 0])
             kf.y = float(solved[idx, 1])
             kf.yaw = float(solved[idx, 2])
 
-        latest = self.keyframes[-1]
-        self.set_map_pose_for_odom(
-            latest.x, latest.y, latest.yaw, rx_o, ry_o, ryaw_o
-        )
-        self._rebuild_global_grid_from_keyframes()
-        self._rebuild_local_submap_field()
+        # 2. Propagate delta T rigidly to any keyframes created while worker ran
+        newer_kfs = self.keyframes[k_idx + 1 :]
+        for kf in newer_kfs:
+            dx = kf.x - old_x
+            dy = kf.y - old_y
+            kf.x = new_x + c_d * dx - s_d * dy
+            kf.y = new_y + s_d * dx + c_d * dy
+            kf.yaw = wrap_angle(kf.yaw + d_theta)
+
+        # 3. Compose delta T on the left of map -> odom correction
+        tx = self.corr_x - old_x
+        ty = self.corr_y - old_y
+        self.corr_x = new_x + c_d * tx - s_d * ty
+        self.corr_y = new_y + s_d * tx + c_d * ty
+        self.corr_theta = wrap_angle(self.corr_theta + d_theta)
+
+        self.loop_edges = list(res['loop_edges'])
+
+        # 4. Swap rebuilt global grid and replay ONLY the 1-2 newer keyframes + open buffer
+        self.log_odds = res['lo']
+        self.seen = res['seen']
+        self.origin_x = float(res['ox0'])
+        self.origin_y = float(res['oy0'])
+        self.height, self.width = self.log_odds.shape
+        self.initialized = True
+
+        if newer_kfs:
+            # Non-destructively sync currently accumulating active keyframe before replay
+            if self._act_frames > 0:
+                self._flush_active_buffer_to_kf(self.keyframes[-1])
+            for kf in newer_kfs:
+                ox, oy = self._body_to_world(kf.occ_bx, kf.occ_by, kf.x, kf.y, kf.yaw)
+                fx, fy = self._body_to_world(kf.free_bx, kf.free_by, kf.x, kf.y, kf.yaw)
+                min_x = kf.x - self.robot_clear_radius
+                max_x = kf.x + self.robot_clear_radius
+                min_y = kf.y - self.robot_clear_radius
+                max_y = kf.y + self.robot_clear_radius
+                if ox.size > 0:
+                    min_x = min(min_x, float(ox.min()))
+                    max_x = max(max_x, float(ox.max()))
+                    min_y = min(min_y, float(oy.min()))
+                    max_y = max(max_y, float(oy.max()))
+                if fx.size > 0:
+                    min_x = min(min_x, float(fx.min()))
+                    max_x = max(max_x, float(fx.max()))
+                    min_y = min(min_y, float(fy.min()))
+                    max_y = max(max_y, float(fy.max()))
+                self._ensure_bounds(min_x, max_x, min_y, max_y)
+                self._rasterize_world_scan_into_arrays(
+                    self.log_odds,
+                    self.seen,
+                    self.origin_x,
+                    self.origin_y,
+                    kf.x,
+                    kf.y,
+                    ox,
+                    oy,
+                    fx,
+                    fy,
+                    self.log_odds_occ,
+                    self.log_odds_free,
+                    occ_w=kf.occ_w if kf.occ_w.size == ox.size else None,
+                    free_w=kf.free_w if kf.free_w.size == fx.size else None,
+                )
+
+        # 5. Swap or refresh local submap field
+        if len(newer_kfs) >= 2:
+            self._rebuild_local_submap_field(include_active=False)
+        else:
+            rebuilt_local = res.get('rebuilt_local')
+            if rebuilt_local is not None:
+                field, lox, loy, wc = rebuilt_local
+                self._local_field = field
+                self._local_origin_x = lox
+                self._local_origin_y = loy
+                self._local_h, self._local_w = field.shape
+                self._local_wall_count = wc
+
         self._last_loop_kf = k_idx
         self.loop_closures += 1
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
+        self.dirty = True
         self.last_loop_info = (
-            'LOOP#%d kf %d->%d (arc=%.1fm) closed shift=(%.2fm, %.1fdeg) score=%.1f [%.1f ms]'
+            'LOOP#%d kf %d->%d (arc=%.1fm) closed shift=(%.2fm, %.1fdeg) '
+            'score=%.1f [%.1f ms, +%d new kfs]'
             % (
                 self.loop_closures,
                 k_idx,
-                best_j,
-                cur_kf.cum_dist - ref_kf.cum_dist,
-                shift_xy,
-                shift_deg,
-                fine_score,
-                elapsed_ms,
+                res['best_j'],
+                res['arc_m'],
+                res['shift_xy'],
+                res['shift_deg'],
+                res['fine_score'],
+                res['elapsed_ms'],
+                len(newer_kfs),
             )
         )
         return True
+
+    def _try_loop_closure_sync(self) -> bool:
+        """Synchronous loop-closure convenience wrapper for offline/unit tests."""
+        job = self.prepare_loop_closure_job()
+        if job is None:
+            return False
+        res = self.compute_loop_closure_job(job)
+        return self.apply_loop_closure_result(res)
 
     # ------------------------------------------------------------------
     # Main integration entry point
@@ -1264,6 +1684,7 @@ class VoxelGrid2DAccumulator:
         robot_z: float = 0.0,
         robot_yaw: float = 0.0,
         allow_alignment: bool = True,
+        defer_loop_closure: bool = False,
     ) -> Tuple[int, int]:
         """Align and integrate one deskewed 3D pointcloud frame (in odom coordinates)."""
         if x.size == 0:
@@ -1365,41 +1786,88 @@ class VoxelGrid2DAccumulator:
             self.log_odds_free,
         )
 
-        # 3. Keyframe creation, local submap refresh, and loop-closure check
-        need_kf = False
-        cum_dist = 0.0
+        # 3. Dense multi-frame keyframe accumulation & finalization
+        empty_f = np.empty(0, dtype=np.float32)
+        empty_w = np.empty(0, dtype=np.int16)
         if not self.keyframes:
-            need_kf = occ_bx.size >= 8 or free_bx.size >= 20
-        elif len(self.keyframes) < self.max_keyframes:
-            prev_kf = self.keyframes[-1]
-            d_move = math.hypot(pred_x - prev_kf.x, pred_y - prev_kf.y)
-            d_turn = abs(wrap_angle(pred_yaw - prev_kf.yaw))
-            if d_move >= self.keyframe_dist_m or d_turn >= self.keyframe_yaw_rad:
-                need_kf = True
-                cum_dist = prev_kf.cum_dist + d_move
+            if occ_bx.size >= 8 or free_bx.size >= 20:
+                kf0 = Keyframe2D(
+                    x=pred_x,
+                    y=pred_y,
+                    yaw=pred_yaw,
+                    cum_dist=0.0,
+                    occ_bx=empty_f,
+                    occ_by=empty_f,
+                    occ_w=empty_w,
+                    free_bx=empty_f,
+                    free_by=empty_f,
+                    free_w=empty_w,
+                    n_frames=0,
+                )
+                self.keyframes.append(kf0)
+                self._act_occ.fill(0)
+                self._act_free.fill(0)
+                self._act_frames = 0
+                self._accumulate_frame_into_active_buffer(
+                    kf0, ox_map, oy_map, fx_map, fy_map
+                )
+        else:
+            cur_kf = self.keyframes[-1]
+            d_move = math.hypot(pred_x - cur_kf.x, pred_y - cur_kf.y)
+            d_turn = abs(wrap_angle(pred_yaw - cur_kf.yaw))
+            if (
+                len(self.keyframes) < self.max_keyframes
+                and (d_move >= self.keyframe_dist_m or d_turn >= self.keyframe_yaw_rad)
+            ):
+                # Finalize cur_kf with ALL frames accumulated since its creation
+                self._flush_active_buffer_to_kf(cur_kf)
+                finalized_idx = len(self.keyframes) - 1
 
-        if need_kf:
-            new_kf = Keyframe2D(
-                x=pred_x,
-                y=pred_y,
-                yaw=pred_yaw,
-                cum_dist=cum_dist,
-                occ_bx=occ_bx.copy(),
-                occ_by=occ_by.copy(),
-                free_bx=free_bx.copy(),
-                free_by=free_by.copy(),
-            )
-            if self.keyframes:
-                prev_kf = self.keyframes[-1]
+                # Open next active keyframe at current pose
+                next_kf = Keyframe2D(
+                    x=pred_x,
+                    y=pred_y,
+                    yaw=pred_yaw,
+                    cum_dist=cur_kf.cum_dist + d_move,
+                    occ_bx=empty_f,
+                    occ_by=empty_f,
+                    occ_w=empty_w,
+                    free_bx=empty_f,
+                    free_by=empty_f,
+                    free_w=empty_w,
+                    n_frames=0,
+                )
                 z_ox, z_oy, z_ot = _se2_relative(
-                    prev_kf.x, prev_kf.y, prev_kf.yaw, new_kf.x, new_kf.y, new_kf.yaw
+                    cur_kf.x, cur_kf.y, cur_kf.yaw, next_kf.x, next_kf.y, next_kf.yaw
                 )
                 self.odom_edges.append(
-                    (len(self.keyframes) - 1, len(self.keyframes), z_ox, z_oy, z_ot)
+                    (finalized_idx, finalized_idx + 1, z_ox, z_oy, z_ot)
                 )
-            self.keyframes.append(new_kf)
-            if not self._try_loop_closure(robot_x, robot_y, robot_yaw):
-                self._rebuild_local_submap_field()
+                self.keyframes.append(next_kf)
+
+                # Reset active buffer & accumulate current frame into next_kf
+                self._act_occ.fill(0)
+                self._act_free.fill(0)
+                self._act_frames = 0
+                self._accumulate_frame_into_active_buffer(
+                    next_kf, ox_map, oy_map, fx_map, fy_map
+                )
+
+                # Refresh local submap from dense finalized keyframes
+                self._rebuild_local_submap_field(include_active=False)
+
+                # Queue finalized_idx for async (or sync) loop closure
+                self._pending_loop_kf_idx = finalized_idx
+                if not defer_loop_closure:
+                    self._try_loop_closure_sync()
+            else:
+                self._accumulate_frame_into_active_buffer(
+                    cur_kf, ox_map, oy_map, fx_map, fy_map
+                )
+                # Early startup bootstrap: activate frontend tracking after 2-3 frames
+                if len(self.keyframes) == 1 and self._act_frames in (2, 5, 10):
+                    self._flush_active_buffer_to_kf(cur_kf)
+                    self._rebuild_local_submap_field(include_active=True)
 
         self.frame_count += 1
         self.dirty = True
@@ -1560,15 +2028,15 @@ if _ROS_AVAILABLE:
             self.declare_parameter('normal_only_alignment', True)
             self.declare_parameter('enable_yaw_alignment', True)
             self.declare_parameter('enable_loop_closure', True)
-            self.declare_parameter('keyframe_dist_m', 0.25)
-            self.declare_parameter('keyframe_yaw_deg', 8.0)
-            self.declare_parameter('local_submap_keyframes', 36)
+            self.declare_parameter('keyframe_dist_m', 0.50)
+            self.declare_parameter('keyframe_yaw_deg', 15.0)
+            self.declare_parameter('local_submap_keyframes', 24)
             self.declare_parameter('max_keyframes', 800)
             self.declare_parameter('loop_min_travel_m', 12.0)
             self.declare_parameter('loop_trigger_radius_m', 6.0)
             self.declare_parameter('loop_coarse_xy_m', 3.00)
             self.declare_parameter('loop_coarse_yaw_deg', 22.0)
-            self.declare_parameter('loop_min_score', 40.0)
+            self.declare_parameter('loop_min_score', 45.0)
 
             self.declare_parameter('match_search_cells', 5)
             self.declare_parameter('match_yaw_deg', 1.5)
@@ -1659,6 +2127,7 @@ if _ROS_AVAILABLE:
             )
 
             self._lock = threading.Lock()
+            self._loop_busy: bool = False
             self._has_pose: bool = False
             self._rx: float = 0.0
             self._ry: float = 0.0
@@ -1705,12 +2174,14 @@ if _ROS_AVAILABLE:
             self.publish_timer = self.create_timer(1.0 / pub_hz, self._on_publish_timer)
 
             self.get_logger().info(
-                'voxel_grid_mapper v3.0 (submap + pose-graph loop closure) ready: '
-                'cloud=%s pose=%s -> %s (local_kfs=%d, loop_closure=%s)'
+                'voxel_grid_mapper v3.1 (dense multi-frame keyframes + async loop closure) ready: '
+                'cloud=%s pose=%s -> %s (kf=%.2fm/%.0fdeg, local_kfs=%d, loop_closure=%s)'
                 % (
                     cloud_topic,
                     pose_topic,
                     map_topic,
+                    self.acc.keyframe_dist_m,
+                    math.degrees(self.acc.keyframe_yaw_rad),
                     self.acc.local_submap_keyframes,
                     self.acc.enable_loop_closure,
                 )
@@ -1794,39 +2265,76 @@ if _ROS_AVAILABLE:
                 return
             x, y, z = xyz
 
-            loop_log = ''
-            loop_diag = ''
+            loop_job = None
             with self._lock:
                 prev_cx, prev_cy, prev_ct = (
                     self.acc.corr_x,
                     self.acc.corr_y,
                     self.acc.corr_theta,
                 )
-                prev_loops = self.acc.loop_closures
-                self.acc.last_loop_diag = ''
                 self.acc.integrate_points(
-                    x, y, z, rx, ry, rz, ryaw, allow_alignment=True
+                    x,
+                    y,
+                    z,
+                    rx,
+                    ry,
+                    rz,
+                    ryaw,
+                    allow_alignment=True,
+                    defer_loop_closure=True,
                 )
                 new_cx, new_cy, new_ct = (
                     self.acc.corr_x,
                     self.acc.corr_y,
                     self.acc.corr_theta,
                 )
-                if self.acc.loop_closures > prev_loops:
-                    loop_log = self.acc.last_loop_info
-                elif self.acc.last_loop_diag:
-                    loop_diag = self.acc.last_loop_diag
-
-            if loop_log:
-                self.get_logger().info(loop_log)
-            elif loop_diag:
-                now_m = time.monotonic()
-                if now_m - self._last_loop_diag_mono >= 5.0:
-                    self._last_loop_diag_mono = now_m
-                    self.get_logger().info(loop_diag)
+                if not self._loop_busy:
+                    loop_job = self.acc.prepare_loop_closure_job()
+                    if loop_job is not None:
+                        self._loop_busy = True
 
             if new_cx != prev_cx or new_cy != prev_cy or new_ct != prev_ct:
                 self._broadcast_map_odom_tf(new_cx, new_cy, new_ct)
+
+            if loop_job is not None:
+                worker = threading.Thread(
+                    target=self._run_loop_closure_worker,
+                    args=(loop_job,),
+                    daemon=True,
+                )
+                worker.start()
+
+        def _run_loop_closure_worker(self, job: Dict) -> None:
+            try:
+                res = self.acc.compute_loop_closure_job(job)
+                applied = False
+                loop_log = ''
+                loop_diag = ''
+                cx = cy = ct = 0.0
+                with self._lock:
+                    applied = self.acc.apply_loop_closure_result(res)
+                    if applied:
+                        loop_log = self.acc.last_loop_info
+                        cx = self.acc.corr_x
+                        cy = self.acc.corr_y
+                        ct = self.acc.corr_theta
+                    else:
+                        loop_diag = self.acc.last_loop_diag
+                    self._loop_busy = False
+
+                if applied:
+                    self._broadcast_map_odom_tf(cx, cy, ct)
+                    if loop_log:
+                        self.get_logger().info(loop_log)
+                elif loop_diag:
+                    now_m = time.monotonic()
+                    if now_m - self._last_loop_diag_mono >= 5.0:
+                        self._last_loop_diag_mono = now_m
+                        self.get_logger().info(loop_diag)
+            except Exception as exc:
+                with self._lock:
+                    self._loop_busy = False
+                self.get_logger().error('Async loop closure worker error: %s' % exc)
 
         def _on_publish_timer(self) -> None:
             t0 = time.monotonic()
