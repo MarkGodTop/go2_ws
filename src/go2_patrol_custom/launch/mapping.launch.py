@@ -182,6 +182,8 @@ def generate_launch_description():
                 'lock_confirmed_walls': True,
                 'free_erode_min_range': 0.85,
                 'enable_xy_alignment': True,
+                'normal_only_alignment': True,
+                'max_xy_corr_m': 0.45,
                 'enable_yaw_alignment': False,
                 'max_yaw_corr_deg': 2.0,
                 'match_search_cells': 8,
