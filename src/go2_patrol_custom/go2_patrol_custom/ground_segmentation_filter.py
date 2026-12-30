@@ -266,12 +266,19 @@ class RadialGroundSegmenter:
             est_grid[:, ring] = ring_z
             prev_z = ring_z
 
-        # Light circular sector smoothing across adjacent angular bins
+        # Masked circular sector smoothing: only blend with adjacent sectors that
+        # actually observed ground at this ring so FOV edges (e.g. Go2 L2 blind rear)
+        # never drag sloped ground elevation downward into false obstacles.
+        obs_mask = np.isfinite(ground_grid)
+        w_c = np.where(obs_mask, 0.60, 0.20).astype(np.float32)
+        w_l = np.where(np.roll(obs_mask, 1, axis=0), 0.20, 0.0).astype(np.float32)
+        w_r = np.where(np.roll(obs_mask, -1, axis=0), 0.20, 0.0).astype(np.float32)
+        w_sum = np.maximum(w_c + w_l + w_r, 1e-6)
         smooth_grid = (
-            0.60 * est_grid
-            + 0.20 * np.roll(est_grid, 1, axis=0)
-            + 0.20 * np.roll(est_grid, -1, axis=0)
-        )
+            w_c * est_grid
+            + w_l * np.roll(est_grid, 1, axis=0)
+            + w_r * np.roll(est_grid, -1, axis=0)
+        ) / w_sum
 
         # Linearly interpolate ground elevation radially between adjacent ring centers
         # so points near a ring's far edge on uphill/downhill slopes never leak as false obstacles.
