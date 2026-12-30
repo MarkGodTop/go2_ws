@@ -2047,7 +2047,7 @@
 
         // Safety & RTK
         const safety = String(telemetry.safety_status || 'UNKNOWN');
-        const isHardSafetyStop = /GEOFENCE_HARD_STOP|LOC_LOST_HARD_STOP|HARD_FULL_STOP/i.test(safety);
+        const isHardSafetyStop = /ESTOP_LATCHED|GEOFENCE_HARD_STOP|LOC_LOST_HARD_STOP|HARD_FULL_STOP/i.test(safety);
         badgeSafety.textContent = '安全: ' + safety;
         badgeSafety.className = 'badge ' + (
           safety === 'OK' || safety === 'IDLE_WATCHDOG_ZERO' ? 'ok' :

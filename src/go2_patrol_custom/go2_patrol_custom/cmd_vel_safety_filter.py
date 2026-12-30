@@ -217,8 +217,11 @@ if _ROS_AVAILABLE:
             self.loc_status_sub = self.create_subscription(
                 String, '/localization/status', self._on_loc_status, latched_qos
             )
+            self.task_cmd_sub = self.create_subscription(
+                String, '/nav/task_cmd', self._on_task_cmd, cmd_qos
+            )
             self.cmd_pub = self.create_publisher(Twist, cmd_out, 10)
-            self.status_pub = self.create_publisher(String, '/safety_filter/status', 10)
+            self.status_pub = self.create_publisher(String, '/safety_filter/status', latched_qos)
 
             self.last_cmd: Twist = Twist()
             self.last_cmd_time: Optional[float] = None
@@ -231,6 +234,8 @@ if _ROS_AVAILABLE:
             self._smooth_vy: float = 0.0
             self._smooth_wz: float = 0.0
             self._idle_zero_sent_count: int = 0
+            self.estop_latched: bool = False
+            self._estop_zero_sent_count: int = 0
 
             self.keepout_zones: List[Dict[str, Any]] = []
             self.robot_pose: Optional[Tuple[float, float, float]] = None
@@ -288,6 +293,29 @@ if _ROS_AVAILABLE:
             except Exception:
                 pass
 
+        def _on_task_cmd(self, msg: String) -> None:
+            try:
+                payload = json.loads(msg.data)
+                if not isinstance(payload, dict):
+                    return
+                cmd = str(payload.get('cmd', '')).strip().lower()
+            except Exception:
+                return
+
+            if cmd == 'stop':
+                self.estop_latched = True
+                self._estop_zero_sent_count = 0
+                self._smooth_vx = 0.0
+                self._smooth_vy = 0.0
+                self._smooth_wz = 0.0
+                self.cmd_pub.publish(Twist())
+                self._publish_status('ESTOP_LATCHED')
+            elif cmd in ('goto', 'goto_pose', 'goto_node', 'patrol_start', 'estop_reset'):
+                if self.estop_latched:
+                    self.estop_latched = False
+                    self._estop_zero_sent_count = 0
+                    self.get_logger().info('Emergency stop latch released by new command: %s' % cmd)
+
         def _on_scan(self, msg: LaserScan) -> None:
             self.last_scan_time = self._now_sec()
             half_rad = math.radians(float(self.get_parameter('front_half_angle_deg').value))
@@ -342,9 +370,24 @@ if _ROS_AVAILABLE:
 
             out = Twist()
 
+            # 0. Hardware-grade emergency stop latch: overrides ANY runaway Nav2 /cmd_vel_nav
+            # until the operator explicitly dispatches a new navigation command.
+            idle_burst = max(1, int(self.get_parameter('idle_zero_burst_count').value))
+            if self.estop_latched:
+                self._smooth_vx = 0.0
+                self._smooth_vy = 0.0
+                self._smooth_wz = 0.0
+                nav_streaming = (
+                    self.last_cmd_time is not None and (now - self.last_cmd_time) <= wd_timeout
+                )
+                if nav_streaming or self._estop_zero_sent_count < idle_burst:
+                    self.cmd_pub.publish(out)
+                    self._estop_zero_sent_count += 1
+                self._publish_status('ESTOP_LATCHED')
+                return
+
             # 1. Watchdog check: send a bounded zero-velocity stop burst, then go silent
             # so the operator's handheld Unitree remote is not fought by 20 Hz StopMove().
-            idle_burst = max(1, int(self.get_parameter('idle_zero_burst_count').value))
             if self.last_cmd_time is None or (now - self.last_cmd_time) > wd_timeout:
                 self._smooth_vx = 0.0
                 self._smooth_vy = 0.0

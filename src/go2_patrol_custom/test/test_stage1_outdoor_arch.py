@@ -469,12 +469,23 @@ class TestP0P1Um982AndSafetyFixes(unittest.TestCase):
         self.assertTrue(p1_to_p2[0]['is_transit'])
         self.assertFalse(p1_to_p2[-1]['is_transit'])
 
-        # Verify nav_task_executor wires outdoor auto-segmentation into _dispatch_current_patrol_leg
+        # Verify nav_task_executor wires outdoor auto-segmentation, smooth preemption,
+        # cancel-all E-STOP, and no blind diagonal skipping into _handle_patrol_leg_failure
         exec_path = os.path.join(PKG_ROOT, 'go2_patrol_custom', 'nav_task_executor.py')
         with open(exec_path, 'r', encoding='utf-8') as f:
             exec_src = f.read()
         self.assertIn('Auto-segmented outdoor patrol leg', exec_src)
         self.assertIn('routed via topo graph', exec_src)
+        self.assertIn('smooth_preempt=True', exec_src)
+        self.assertIn('_cancel_all_nav2_goals', exec_src)
+        self.assertIn('disallow_blind_skip', exec_src)
+
+        # Verify cmd_vel_safety_filter latches ESTOP_LATCHED directly on /nav/task_cmd stop
+        sf_path = os.path.join(PKG_ROOT, 'go2_patrol_custom', 'cmd_vel_safety_filter.py')
+        with open(sf_path, 'r', encoding='utf-8') as f:
+            sf_src = f.read()
+        self.assertIn('ESTOP_LATCHED', sf_src)
+        self.assertIn('estop_latched', sf_src)
 
     @unittest.skipIf(np is None, 'numpy not installed in host Python (runs on Go2 EDU)')
     def test_world_points_to_body_transform(self) -> None:

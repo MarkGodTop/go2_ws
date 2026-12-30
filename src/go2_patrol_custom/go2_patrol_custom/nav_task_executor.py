@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import rclpy
 from action_msgs.msg import GoalStatus
+from action_msgs.srv import CancelGoal
 from geometry_msgs.msg import PoseStamped, Twist
 from nav2_msgs.action import NavigateToPose
 from rclpy.action import ActionClient
@@ -99,6 +100,8 @@ class NavTaskExecutor(Node):
         )
 
         self.action_client = ActionClient(self, NavigateToPose, self.action_name)
+        cancel_srv_name = '/%s/_action/cancel_goal' % self.action_name.lstrip('/')
+        self.cancel_all_client = self.create_client(CancelGoal, cancel_srv_name)
 
         self.waypoints_sub = self.create_subscription(
             String, '/waypoints/list', self._on_waypoints_list, latched_qos
@@ -256,6 +259,15 @@ class NavTaskExecutor(Node):
                 handle.cancel_goal_async()
             except Exception as exc:
                 self.get_logger().warn('Cancel Nav2 goal warning: %s' % exc)
+
+    def _cancel_all_nav2_goals(self) -> None:
+        """Broadcast a zero-UUID CancelGoal request to cancel ALL active/pending Nav2 goals."""
+        try:
+            if self.cancel_all_client.service_is_ready():
+                req = CancelGoal.Request()
+                self.cancel_all_client.call_async(req)
+        except Exception as exc:
+            self.get_logger().warn('Cancel-all Nav2 goals warning: %s' % exc)
 
     def _check_keepout_violation(
         self, tx: float, ty: float, frame_id: str
@@ -472,6 +484,7 @@ class NavTaskExecutor(Node):
         yaw: float,
         timeout_sec: float,
         frame_id: str,
+        smooth_preempt: bool = False,
     ) -> bool:
         if self.pause_on_loc_lost and self.loc_health == 'LOST':
             self._clear_patrol()
@@ -522,7 +535,13 @@ class NavTaskExecutor(Node):
                 % (old_task_id, old_wp_name, task_id, label)
             )
             self.goal_seq += 1
-            self._cancel_active_goal_handle()
+            if not smooth_preempt:
+                self._cancel_active_goal_handle()
+            else:
+                # Let Nav2 SimpleActionServer atomically preempt the previous transit leg
+                # when send_goal_async(new_goal) arrives; sending an async cancel right
+                # before send_goal_async races in Foxy and can abort the newly accepted leg.
+                self.goal_handle = None
             self._clear_active_task()
             if not self.patrol_active and not self.route_active:
                 self._publish_status(
@@ -758,7 +777,7 @@ class NavTaskExecutor(Node):
         )
         self._dispatch_current_patrol_leg()
 
-    def _dispatch_current_route_leg(self) -> None:
+    def _dispatch_current_route_leg(self, smooth_preempt: bool = False) -> None:
         if not self.route_active or not self.route_legs:
             return
         leg = self.route_legs[self.route_leg_index]
@@ -772,6 +791,7 @@ class NavTaskExecutor(Node):
             yaw=float(leg.get('yaw', 0.0)),
             timeout_sec=float(leg.get('timeout_sec', self.default_timeout_sec)),
             frame_id=self.frame_id,
+            smooth_preempt=smooth_preempt,
         )
         if not ok:
             self._clear_route()
@@ -1026,6 +1046,7 @@ class NavTaskExecutor(Node):
         dist = self.distance_remaining
         self.goal_seq += 1
         self._cancel_active_goal_handle()
+        self._cancel_all_nav2_goals()
         self._clear_patrol()
         self._clear_route()
         self._clear_active_task()
@@ -1041,6 +1062,8 @@ class NavTaskExecutor(Node):
 
     def _handle_stop(self) -> None:
         self.cmd_vel_nav_pub.publish(Twist())
+        self._cancel_active_goal_handle()
+        self._cancel_all_nav2_goals()
         if (
             self.phase in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING')
             or self.patrol_active
@@ -1055,12 +1078,11 @@ class NavTaskExecutor(Node):
             )
             dist = self.distance_remaining
             self.goal_seq += 1
-            self._cancel_active_goal_handle()
             self._clear_patrol()
             self._clear_route()
             self._clear_active_task()
             self.get_logger().warn(
-                'Emergency stop received: canceled %s (%s) and zeroed /cmd_vel_nav.'
+                'Emergency stop received: canceled %s (%s), broadcast Nav2 cancel-all, and zeroed /cmd_vel_nav.'
                 % (task_id, wp_name)
             )
             self._publish_status(
@@ -1072,7 +1094,9 @@ class NavTaskExecutor(Node):
                 elapsed_sec=elapsed,
             )
         else:
-            self.get_logger().warn('Emergency stop received (idle): zeroed /cmd_vel_nav.')
+            self.get_logger().warn(
+                'Emergency stop received (idle): broadcast Nav2 cancel-all and zeroed /cmd_vel_nav.'
+            )
 
     # ------------------------------------------------------------------
     # Nav2 action callbacks & monitor timer
@@ -1171,7 +1195,7 @@ class NavTaskExecutor(Node):
                         'Topo transit leg reached within %.2fm; smooth handoff to leg %d/%d.'
                         % (euclid_rem, self.route_leg_index + 1, len(self.route_legs))
                     )
-                    self._dispatch_current_route_leg()
+                    self._dispatch_current_route_leg(smooth_preempt=True)
 
     def _on_result(self, seq: int, future: Any) -> None:
         if seq != self.goal_seq:
@@ -1304,8 +1328,12 @@ class NavTaskExecutor(Node):
         elapsed: float,
         detail: str = '',
     ) -> None:
-        """Skip a single failed patrol leg to continue the route; abort if consecutive failures reach limit."""
-        if self.patrol_active and self.patrol_waypoints:
+        """Skip a single failed patrol leg to continue the route; abort if unsafe or consecutive failures reach limit."""
+        disallow_blind_skip = (
+            reason == 'PATH_CROSSES_KEEPOUT'
+            or (self.max_direct_goal_dist_m > 0.0 and not self.topo_graph.nodes)
+        )
+        if self.patrol_active and self.patrol_waypoints and not disallow_blind_skip:
             self._clear_route()
             self.patrol_consecutive_failures += 1
             next_idx = self.patrol_index + 1
