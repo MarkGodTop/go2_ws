@@ -577,6 +577,7 @@ class NavTaskExecutor(Node):
     def _dispatch_current_patrol_leg(self) -> None:
         if not self.patrol_active or not self.patrol_waypoints:
             return
+        self._clear_route()
         wp_name = self.patrol_waypoints[self.patrol_index]
         wp = self.waypoints_by_name.get(wp_name)
         leg_task_id = '%s_L%d_%d' % (self.patrol_id, self.patrol_lap, self.patrol_index + 1)
@@ -596,12 +597,78 @@ class NavTaskExecutor(Node):
             )
             return
 
+        tx = float(wp['x'])
+        ty = float(wp['y'])
+        yaw = float(wp.get('yaw', 0.0))
+
+        # In outdoor rolling mode, long patrol legs (> rolling-window reach) must be
+        # split into <= max_direct_goal_dist_m sub-legs (preferring topo graph if matched)
+        # so planner_server never rejects them as "off the global costmap".
+        if self.max_direct_goal_dist_m > 0.0 and self.robot_pose is not None:
+            if self.topo_graph.resolve_node_id(wp_name) is not None:
+                legs, reason = self.topo_graph.build_segmented_legs(
+                    start_xy=(self.robot_pose[0], self.robot_pose[1]),
+                    target_node_query=wp_name,
+                    max_leg_length_m=self.topo_max_leg_length_m,
+                    max_snap_dist_m=self.topo_max_snap_dist_m,
+                    keepout_zones=self.keepout_zones,
+                    keepout_margin_m=self.keepout_safety_margin_m,
+                )
+                if legs:
+                    self.route_active = True
+                    self.route_task_id = leg_task_id
+                    self.route_target_label = wp_name
+                    self.route_legs = legs
+                    self.route_leg_index = 0
+                    self.route_handoff_in_flight = False
+                    self.get_logger().info(
+                        'Patrol leg %s -> %s routed via topo graph (%d sub-legs)'
+                        % (leg_task_id, wp_name, len(legs))
+                    )
+                    self._dispatch_current_route_leg()
+                    return
+
+            dist = math.hypot(tx - self.robot_pose[0], ty - self.robot_pose[1])
+            if dist > self.max_direct_goal_dist_m:
+                legs, reason = build_direct_segmented_legs(
+                    start_xy=(self.robot_pose[0], self.robot_pose[1]),
+                    target_xy=(tx, ty),
+                    target_yaw=yaw,
+                    label=wp_name,
+                    max_leg_length_m=self.max_direct_goal_dist_m,
+                    keepout_zones=self.keepout_zones,
+                    keepout_margin_m=self.keepout_safety_margin_m,
+                )
+                if legs is None or not legs:
+                    self._handle_patrol_leg_failure(
+                        task_id=leg_task_id,
+                        wp_name=wp_name,
+                        reason=reason,
+                        dist=dist,
+                        elapsed=0.0,
+                        detail='%.1fm' % dist,
+                    )
+                    return
+
+                self.route_active = True
+                self.route_task_id = leg_task_id
+                self.route_target_label = wp_name
+                self.route_legs = legs
+                self.route_leg_index = 0
+                self.route_handoff_in_flight = False
+                self.get_logger().info(
+                    'Auto-segmented outdoor patrol leg %s -> %s (%.1fm -> %d sub-legs)'
+                    % (leg_task_id, wp_name, dist, len(legs))
+                )
+                self._dispatch_current_route_leg()
+                return
+
         self._dispatch_goal(
             task_id=leg_task_id,
             label=wp_name,
-            tx=float(wp['x']),
-            ty=float(wp['y']),
-            yaw=float(wp.get('yaw', 0.0)),
+            tx=tx,
+            ty=ty,
+            yaw=yaw,
             timeout_sec=self.patrol_timeout_sec,
             frame_id=self.frame_id,
         )
@@ -669,9 +736,10 @@ class NavTaskExecutor(Node):
         timeout_sec = self._parse_timeout_sec(payload)
 
         # Cancel any prior task cleanly before starting new patrol
-        if self.phase in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING'):
+        if self.phase in ('WAITING_ACCEPT', 'RUNNING', 'DWELLING') or self.route_active:
             self.goal_seq += 1
             self._cancel_active_goal_handle()
+            self._clear_route()
             self._clear_active_task()
 
         self.patrol_active = True
@@ -1019,6 +1087,7 @@ class NavTaskExecutor(Node):
             wp_name = self.active_waypoint_name
             elapsed = time.monotonic() - self.task_start_mono
             self._clear_patrol()
+            self._clear_route()
             self._clear_active_task()
             self.get_logger().error('Task %s goal response error: %s' % (task_id, exc))
             self._publish_status(
@@ -1044,6 +1113,7 @@ class NavTaskExecutor(Node):
             wp_name = self.active_waypoint_name
             elapsed = time.monotonic() - self.task_start_mono
             self._clear_patrol()
+            self._clear_route()
             self._clear_active_task()
             self.get_logger().warn('Task %s rejected by Nav2.' % task_id)
             self._publish_status(
@@ -1134,15 +1204,21 @@ class NavTaskExecutor(Node):
                 final_target = self.route_target_label or wp_name
                 final_task = self.route_task_id or task_id
                 self._clear_route()
-                self._publish_status(
-                    task_id=final_task,
-                    waypoint_name=final_target,
-                    state='SUCCEEDED',
-                    reason='ROUTE_COMPLETED',
-                    distance_remaining=0.0,
-                    elapsed_sec=elapsed,
-                )
-                return
+                if self.patrol_active and self.patrol_waypoints:
+                    # Sub-leg sequence for the current patrol waypoint finished;
+                    # continue into patrol dwell / next waypoint below.
+                    task_id = final_task
+                    wp_name = final_target
+                else:
+                    self._publish_status(
+                        task_id=final_task,
+                        waypoint_name=final_target,
+                        state='SUCCEEDED',
+                        reason='ROUTE_COMPLETED',
+                        distance_remaining=0.0,
+                        elapsed_sec=elapsed,
+                    )
+                    return
             if self.patrol_active and self.patrol_waypoints:
                 next_idx = self.patrol_index + 1
                 has_more = False
@@ -1230,6 +1306,7 @@ class NavTaskExecutor(Node):
     ) -> None:
         """Skip a single failed patrol leg to continue the route; abort if consecutive failures reach limit."""
         if self.patrol_active and self.patrol_waypoints:
+            self._clear_route()
             self.patrol_consecutive_failures += 1
             next_idx = self.patrol_index + 1
             has_next = False

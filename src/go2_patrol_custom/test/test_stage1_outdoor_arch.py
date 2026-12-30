@@ -457,6 +457,25 @@ class TestP0P1Um982AndSafetyFixes(unittest.TestCase):
         self.assertIsNone(legs_bad)
         self.assertEqual(reason_bad, 'PATH_CROSSES_KEEPOUT')
 
+        # Patrol P1 -> P2 (24.16m) exceeds 18m rolling-window half-width -> splits into 2 <=14m sub-legs
+        p1_to_p2, p1_p2_reason = build_direct_segmented_legs(
+            start_xy=(-5.38, 5.64), target_xy=(-5.15, -18.52), target_yaw=3.14,
+            label='P2', max_leg_length_m=14.0, keepout_zones=[], keepout_margin_m=0.50,
+        )
+        self.assertEqual(p1_p2_reason, 'OK')
+        assert p1_to_p2 is not None
+        self.assertEqual(len(p1_to_p2), 2)
+        self.assertTrue(all(leg['dist_m'] <= 14.0 for leg in p1_to_p2))
+        self.assertTrue(p1_to_p2[0]['is_transit'])
+        self.assertFalse(p1_to_p2[-1]['is_transit'])
+
+        # Verify nav_task_executor wires outdoor auto-segmentation into _dispatch_current_patrol_leg
+        exec_path = os.path.join(PKG_ROOT, 'go2_patrol_custom', 'nav_task_executor.py')
+        with open(exec_path, 'r', encoding='utf-8') as f:
+            exec_src = f.read()
+        self.assertIn('Auto-segmented outdoor patrol leg', exec_src)
+        self.assertIn('routed via topo graph', exec_src)
+
     @unittest.skipIf(np is None, 'numpy not installed in host Python (runs on Go2 EDU)')
     def test_world_points_to_body_transform(self) -> None:
         pts_map = np.array([[105.0, 200.0, 0.4]], dtype=np.float32)
