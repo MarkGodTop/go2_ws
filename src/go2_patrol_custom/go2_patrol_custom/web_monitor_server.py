@@ -752,6 +752,7 @@ class WebMonitorNode(Node):
             'recording': False,
             'last_recorded_node': '',
         }
+        self._topo_graph_data: Dict[str, Any] = {'nodes': [], 'edges': []}
         self._lowstate_throttle_mono: float = 0.0
         self._sportstate_throttle_mono: float = 0.0
         self._lowstate_raw: Optional[Dict[str, Any]] = None
@@ -839,6 +840,7 @@ class WebMonitorNode(Node):
         )
         self.waypoints_cmd_pub = self.create_publisher(String, '/waypoints/cmd', cmd_qos)
         self.keepout_cmd_pub = self.create_publisher(String, '/keepout/cmd', cmd_qos)
+        self.topo_cmd_pub = self.create_publisher(String, '/topo/cmd', cmd_qos)
         self.task_cmd_pub = self.create_publisher(String, '/nav/task_cmd', cmd_qos)
         self.cmd_vel_nav_pub = self.create_publisher(Twist, '/cmd_vel_nav', cmd_qos)
 
@@ -1008,14 +1010,38 @@ class WebMonitorNode(Node):
                 return
             nodes = payload.get('nodes')
             edges = payload.get('edges')
+            node_list = nodes if isinstance(nodes, list) else []
+            edge_list = edges if isinstance(edges, list) else []
             summary = {
-                'node_count': len(nodes) if isinstance(nodes, list) else 0,
-                'edge_count': len(edges) if isinstance(edges, list) else 0,
+                'node_count': len(node_list),
+                'edge_count': len(edge_list),
                 'recording': bool(payload.get('recording', False)),
                 'last_recorded_node': str(payload.get('last_recorded_node', '')),
             }
+            graph_compact = {
+                'nodes': [
+                    {
+                        'id': str(n.get('id', '')),
+                        'name': str(n.get('name', n.get('id', ''))),
+                        'x': float(n.get('x', 0.0)),
+                        'y': float(n.get('y', 0.0)),
+                    }
+                    for n in node_list
+                    if isinstance(n, dict) and 'x' in n and 'y' in n
+                ],
+                'edges': [
+                    {
+                        'from': str(e.get('from', '')),
+                        'to': str(e.get('to', '')),
+                        'enabled': bool(e.get('enabled', True)),
+                    }
+                    for e in edge_list
+                    if isinstance(e, dict)
+                ],
+            }
             with self._lock:
                 self._topo_summary = summary
+                self._topo_graph_data = graph_compact
         except Exception:
             pass
 
@@ -1225,6 +1251,7 @@ class WebMonitorNode(Node):
                 'safety_status': self._safety_status,
                 'rtk_status': dict(self._rtk_status),
                 'topo_summary': dict(self._topo_summary),
+                'topo_graph': dict(self._topo_graph_data),
                 'capabilities': {
                     'assets_manager_online': assets_online,
                     'task_executor_online': executor_online,
@@ -1513,6 +1540,42 @@ class WebMonitorNode(Node):
         self.get_logger().warn('Web emergency STOP triggered: sent stop + zero /cmd_vel_nav.')
         return {'ok': True, 'message': 'emergency stop sent'}
 
+    def publish_topo_record_start(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        req_id = 'web_topo_start_%d' % int(time.time() * 1000)
+        prefix = str(data.get('prefix', 'R')).strip() or 'R'
+        spacing_m = _parse_finite_float(data.get('spacing_m', 10.0), 'spacing_m')
+        snap_radius_m = _parse_finite_float(data.get('snap_radius_m', 3.0), 'snap_radius_m')
+        spacing_m = max(1.0, min(50.0, spacing_m))
+        snap_radius_m = max(0.0, min(15.0, snap_radius_m))
+        payload: Dict[str, Any] = {
+            'req_id': req_id,
+            'op': 'record_start',
+            'prefix': prefix,
+            'spacing_m': spacing_m,
+            'snap_radius_m': snap_radius_m,
+        }
+        connect_from = str(data.get('connect_from', '')).strip()
+        if connect_from:
+            payload['connect_from'] = connect_from
+        self._publish_json_str(self.topo_cmd_pub, payload)
+        self.get_logger().info(
+            'Web topo record_start: prefix=%s spacing=%.1fm snap=%.1fm'
+            % (prefix, spacing_m, snap_radius_m)
+        )
+        return {'ok': True, 'req_id': req_id, 'message': 'topo recording started'}
+
+    def publish_topo_record_stop(self) -> Dict[str, Any]:
+        req_id = 'web_topo_stop_%d' % int(time.time() * 1000)
+        self._publish_json_str(self.topo_cmd_pub, {'req_id': req_id, 'op': 'record_stop'})
+        self.get_logger().info('Web topo record_stop sent.')
+        return {'ok': True, 'req_id': req_id, 'message': 'topo recording stopped'}
+
+    def publish_topo_clear(self) -> Dict[str, Any]:
+        req_id = 'web_topo_clear_%d' % int(time.time() * 1000)
+        self._publish_json_str(self.topo_cmd_pub, {'req_id': req_id, 'op': 'clear'})
+        self.get_logger().warn('Web topo clear sent.')
+        return {'ok': True, 'req_id': req_id, 'message': 'topo graph cleared'}
+
     def get_log_tail(self, target: str, max_lines: int, client_sig: str = '') -> Dict[str, Any]:
         ws_root = self.ws_root or _resolve_ws_root('')
         return read_latest_log_tail(ws_root, target, max_lines, client_sig)
@@ -1621,6 +1684,9 @@ def _make_handler(node: WebMonitorNode):
                 '/api/nav/cancel',
                 '/api/nav/stop',
                 '/api/map/save',
+                '/api/topo/record_start',
+                '/api/topo/record_stop',
+                '/api/topo/clear',
             )
             data, err = self._read_json_body(allow_empty=allow_empty)
             if err is not None or data is None:
@@ -1652,6 +1718,12 @@ def _make_handler(node: WebMonitorNode):
                     res = node.publish_nav_cancel(data)
                 elif path == '/api/nav/stop':
                     res = node.publish_nav_stop()
+                elif path == '/api/topo/record_start':
+                    res = node.publish_topo_record_start(data)
+                elif path == '/api/topo/record_stop':
+                    res = node.publish_topo_record_stop()
+                elif path == '/api/topo/clear':
+                    res = node.publish_topo_clear()
                 elif path == '/api/map/save':
                     code, res = node.save_map(data)
                     self._send_json(code, res)

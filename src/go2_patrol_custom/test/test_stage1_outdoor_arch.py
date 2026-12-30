@@ -170,6 +170,31 @@ class TestTopoGraphAndRecorder(unittest.TestCase):
         self.assertEqual(n3, 'P003')
         self.assertEqual(len(g.edges), 2)
 
+        # Continue loop and return within 3m of P001 -> auto-closes loop to P001 without duplicate!
+        n4 = rec.feed_pose(g, 6.0, 7.0, math.radians(150.0))
+        self.assertEqual(n4, 'P004')
+        closed = rec.feed_pose(g, 1.2, 0.8, math.radians(-140.0), force=True)
+        self.assertEqual(closed, 'P001')
+        self.assertEqual(rec.last_event, 'snapped_merge')
+        self.assertEqual(len(g.nodes), 4)
+        self.assertTrue(
+            any(
+                (e['from'] == 'P004' and e['to'] == 'P001')
+                or (e['from'] == 'P001' and e['to'] == 'P004')
+                for e in g.edges
+            )
+        )
+        rec.stop()
+
+        # Incremental branch append: start near P002 (within 3m) -> auto-snaps start to P002!
+        rec.start(g, prefix='P', spacing_m=10.0, snap_radius_m=3.0)
+        snapped_start = rec.feed_pose(g, 10.8, 0.9, math.radians(-90.0), force=True)
+        self.assertEqual(snapped_start, 'P002')
+        self.assertEqual(rec.last_event, 'snapped_start')
+        n5 = rec.feed_pose(g, 10.5, -10.5, math.radians(-90.0))
+        self.assertEqual(n5, 'P005')
+        self.assertTrue(any(e['from'] == 'P002' and e['to'] == 'P005' for e in g.edges))
+
 
 class TestKeepoutCloudAndGeofence(unittest.TestCase):
     def setUp(self) -> None:
@@ -324,6 +349,9 @@ class TestWebLogSourcesAndCleanup(unittest.TestCase):
         self.assertIn('data-module="topo"', html)
         self.assertIn('data-module="safety"', html)
         self.assertIn('recommended_log_target', html)
+        self.assertIn('btnTopoStart', html)
+        self.assertIn('/api/topo/record_start', html)
+        self.assertIn('chkTopo', html)
 
 
 def _nmea(body: str) -> str:
@@ -449,13 +477,37 @@ class TestP0P1Um982AndSafetyFixes(unittest.TestCase):
         self.assertEqual(len(legs), 4)
         self.assertTrue(all(leg['dist_m'] <= 14.0 for leg in legs))
 
-        # Direct long goal cutting across pond -> rejected
+        # Direct long goal cutting across giant 40m pond -> still rejected (too large detour)
         legs_bad, reason_bad = build_direct_segmented_legs(
             start_xy=(20.0, -5.0), target_xy=(20.0, 35.0), target_yaw=0.0,
             label='across_pond', max_leg_length_m=14.0, keepout_zones=pond, keepout_margin_m=0.50,
         )
         self.assertIsNone(legs_bad)
         self.assertEqual(reason_bad, 'PATH_CROSSES_KEEPOUT')
+
+        # Direct long goal (P4 -> P1, 18m) blocked only by a small keepout triangle -> auto-bypasses cleanly!
+        small_triangle = [
+            {'id': 'z1', 'name': '禁行区1', 'points': [[-15.5, 5.2], [-13.5, 5.2], [-14.5, 3.6]]}
+        ]
+        bypass_legs, bypass_reason = build_direct_segmented_legs(
+            start_xy=(-23.20, 3.44), target_xy=(-5.38, 5.64), target_yaw=-1.53,
+            label='P1', max_leg_length_m=14.0, keepout_zones=small_triangle, keepout_margin_m=0.50,
+        )
+        self.assertEqual(bypass_reason, 'OK')
+        assert bypass_legs is not None
+        self.assertGreaterEqual(len(bypass_legs), 2)
+        self.assertTrue(all(leg['dist_m'] <= 14.0 for leg in bypass_legs))
+        self.assertEqual(bypass_legs[0]['terrain'], 'direct_bypass')
+        # Verify every bypass segment stays outside the keepout triangle + margin
+        from go2_patrol_custom.topo_graph import segment_violates_keepout
+        prev_xy = (-23.20, 3.44)
+        for leg in bypass_legs:
+            self.assertFalse(
+                segment_violates_keepout(
+                    prev_xy[0], prev_xy[1], leg['x'], leg['y'], small_triangle, margin_m=0.50
+                )
+            )
+            prev_xy = (leg['x'], leg['y'])
 
         # Patrol P1 -> P2 (24.16m) exceeds 18m rolling-window half-width -> splits into 2 <=14m sub-legs
         p1_to_p2, p1_p2_reason = build_direct_segmented_legs(

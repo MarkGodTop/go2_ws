@@ -1038,6 +1038,28 @@
               <div class="empty-tip">暂无禁行区，切换工具条“绘制禁行区”在地图上多点绘制。</div>
             </div>
           </section>
+
+          <!-- Topological Road Network Management -->
+          <section id="sectionTopo" class="panel-section">
+            <div class="section-header">
+              <span>拓扑路网 (<span id="topoCount">0点/0边</span>)</span>
+              <span id="topoRecBadge" class="badge">待机</span>
+            </div>
+            <div class="row-controls">
+              <label for="inputTopoSpacing" style="color:var(--text-muted);">间距(m):</label>
+              <input id="inputTopoSpacing" class="input-sm mono" type="number" min="2" max="30" step="1" value="10" style="width:48px;" />
+              <label for="inputTopoSnap" style="color:var(--text-muted);">吸附(m):</label>
+              <input id="inputTopoSnap" class="input-sm mono" type="number" min="0" max="10" step="0.5" value="3" style="width:48px;" />
+            </div>
+            <div class="row-controls">
+              <button id="btnTopoStart" type="button" class="btn primary">开始录路网</button>
+              <button id="btnTopoStop" type="button" class="btn warn" style="display:none;">停止并保存</button>
+              <button id="btnTopoClear" type="button" class="btn danger" style="margin-left:auto;">清空路网</button>
+            </div>
+            <div id="topoHint" class="empty-tip" style="text-align:left;padding:2px 0;">
+              牵狗沿道路行走录网；靠近已有路口/起点 3m 内自动吸附连网与闭环，支持多次补录。
+            </div>
+          </section>
         </div>
       </aside>
 
@@ -1066,6 +1088,7 @@
             <label class="layer-check"><input type="checkbox" id="chkScan" checked />激光</label>
             <label class="layer-check"><input type="checkbox" id="chkTrail" checked />轨迹</label>
             <label class="layer-check"><input type="checkbox" id="chkPlan" checked />路径</label>
+            <label class="layer-check"><input type="checkbox" id="chkTopo" checked />路网</label>
             <label class="layer-check"><input type="checkbox" id="chkKeepout" checked />禁行区</label>
             <label class="layer-check"><input type="checkbox" id="chkWaypoints" checked />点位</label>
             <label class="layer-check"><input type="checkbox" id="chkGrid" checked />网格</label>
@@ -1189,6 +1212,14 @@
       }
       const sectionWaypoints = document.getElementById('sectionWaypoints');
       const sectionKeepout = document.getElementById('sectionKeepout');
+      const sectionTopo = document.getElementById('sectionTopo');
+      const topoCountEl = document.getElementById('topoCount');
+      const topoRecBadge = document.getElementById('topoRecBadge');
+      const inputTopoSpacing = document.getElementById('inputTopoSpacing');
+      const inputTopoSnap = document.getElementById('inputTopoSnap');
+      const btnTopoStart = document.getElementById('btnTopoStart');
+      const btnTopoStop = document.getElementById('btnTopoStop');
+      const btnTopoClear = document.getElementById('btnTopoClear');
       const assetsOfflineHint = document.getElementById('assetsOfflineHint');
       const wpCountEl = document.getElementById('wpCount');
       const koCountEl = document.getElementById('koCount');
@@ -1236,6 +1267,7 @@
         scan: document.getElementById('chkScan'),
         trail: document.getElementById('chkTrail'),
         plan: document.getElementById('chkPlan'),
+        topo: document.getElementById('chkTopo'),
         keepout: document.getElementById('chkKeepout'),
         waypoints: document.getElementById('chkWaypoints'),
         grid: document.getElementById('chkGrid'),
@@ -2083,6 +2115,20 @@
           logStatTopo.className = 'badge';
         }
 
+        // Sidebar Topo card state
+        sectionTopo.classList.toggle('dimmed', !topoOnline);
+        topoCountEl.textContent = topoNodes + '点/' + topoEdges + '边';
+        topoRecBadge.textContent = !topoOnline ? '未启动' : (topoRec ? ('录路中 ' + (topo.last_recorded_node || '')) : '待机');
+        topoRecBadge.className = 'badge ' + (!topoOnline ? '' : (topoRec ? 'warn' : (topoNodes > 0 ? 'ok' : 'info')));
+        btnTopoStart.textContent = topoNodes > 0 ? '补录路网' : '开始录路网';
+        btnTopoStart.style.display = topoRec ? 'none' : 'inline-flex';
+        btnTopoStop.style.display = topoRec ? 'inline-flex' : 'none';
+        btnTopoStart.disabled = !topoOnline || !pose.valid;
+        btnTopoStop.disabled = !topoOnline;
+        btnTopoClear.disabled = !topoOnline || topoNodes === 0;
+        inputTopoSpacing.disabled = !topoOnline || topoRec;
+        inputTopoSnap.disabled = !topoOnline || topoRec;
+
         logStatGeofence.textContent = '围栏/安全: ' + safety;
         logStatGeofence.className = badgeSafety.className;
 
@@ -2299,6 +2345,67 @@
               ctx.fillText(String(z.name || z.id || ''), cx, cy);
               ctx.restore();
             });
+          }
+
+          // 3.5 Topological road network overlay
+          const tg = telemetry.topo_graph || null;
+          if (layerChecks.topo && layerChecks.topo.checked && tg && Array.isArray(tg.nodes) && tg.nodes.length > 0) {
+            const nodeMap = {};
+            for (let i = 0; i < tg.nodes.length; i++) {
+              const n = tg.nodes[i];
+              if (n && n.id) nodeMap[String(n.id)] = n;
+            }
+            const lastRecId = (telemetry.topo_summary && telemetry.topo_summary.recording)
+              ? String(telemetry.topo_summary.last_recorded_node || '')
+              : '';
+
+            // Edges
+            if (Array.isArray(tg.edges) && tg.edges.length > 0) {
+              ctx.save();
+              ctx.strokeStyle = 'rgba(34, 211, 238, 0.78)';
+              ctx.lineWidth = 2.5;
+              ctx.setLineDash([6, 4]);
+              for (let i = 0; i < tg.edges.length; i++) {
+                const e = tg.edges[i];
+                if (!e || e.enabled === false) continue;
+                const u = nodeMap[String(e.from || '')];
+                const v = nodeMap[String(e.to || '')];
+                if (!u || !v) continue;
+                const [ux, uy] = worldToScreen(Number(u.x || 0), Number(u.y || 0));
+                const [vx, vy] = worldToScreen(Number(v.x || 0), Number(v.y || 0));
+                ctx.beginPath();
+                ctx.moveTo(ux, uy);
+                ctx.lineTo(vx, vy);
+                ctx.stroke();
+              }
+              ctx.setLineDash([]);
+              ctx.restore();
+            }
+
+            // Nodes
+            ctx.save();
+            ctx.font = '11px monospace';
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            for (let i = 0; i < tg.nodes.length; i++) {
+              const n = tg.nodes[i];
+              if (!n) continue;
+              const nid = String(n.id || '');
+              const [nx, ny] = worldToScreen(Number(n.x || 0), Number(n.y || 0));
+              const isLast = lastRecId && nid === lastRecId;
+              ctx.fillStyle = isLast ? '#f59e0b' : '#0891b2';
+              ctx.strokeStyle = isLast ? '#fef08a' : '#67e8f9';
+              ctx.lineWidth = isLast ? 2.5 : 1.5;
+              ctx.beginPath();
+              ctx.arc(nx, ny, isLast ? 5.5 : 4, 0, Math.PI * 2);
+              ctx.fill();
+              ctx.stroke();
+              if (scale >= 12) {
+                ctx.fillStyle = isLast ? '#fde68a' : '#a5f3fc';
+                ctx.fillText(nid, nx + 7, ny - 1);
+              }
+            }
+            ctx.restore();
           }
 
           // 4. Historical trail
@@ -2817,6 +2924,32 @@
         }
         const res = await apiPost('/api/keepout/clear', {});
         if (res) showToast('已清空全部硬禁行区', true);
+      });
+
+      btnTopoStart.addEventListener('click', async function () {
+        const spacingVal = Math.max(2, Math.min(30, Number(inputTopoSpacing.value) || 10));
+        const snapVal = Math.max(0, Math.min(10, Number(inputTopoSnap.value) || 3));
+        const res = await apiPost('/api/topo/record_start', {
+          prefix: 'R',
+          spacing_m: spacingVal,
+          snap_radius_m: snapVal,
+        });
+        if (res) {
+          showToast('已开始录制/补录拓扑路网（间距 ' + spacingVal + 'm，路口吸附 ' + snapVal + 'm）', true);
+        }
+      });
+
+      btnTopoStop.addEventListener('click', async function () {
+        const res = await apiPost('/api/topo/record_stop', {});
+        if (res) showToast('已停止并保存拓扑路网（靠近路口已自动合龙）', true);
+      });
+
+      btnTopoClear.addEventListener('click', async function () {
+        if (!window.confirm('确认清空全部拓扑路网？清空后将丢失已录道路。')) {
+          return;
+        }
+        const res = await apiPost('/api/topo/clear', {});
+        if (res) showToast('已清空拓扑路网', true);
       });
 
       document.getElementById('btnUndoVertex').addEventListener('click', function () {

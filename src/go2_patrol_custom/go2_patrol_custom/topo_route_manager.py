@@ -48,6 +48,7 @@ class TeachRecorderHelper:
         spacing_m: float = 10.0,
         min_turn_dist_m: float = 2.5,
         turn_deg: float = 28.0,
+        snap_radius_m: float = 3.0,
         prefix: str = 'R',
         terrain: str = 'flat',
         bidirectional: bool = True,
@@ -56,18 +57,22 @@ class TeachRecorderHelper:
         self.spacing_m = max(1.0, float(spacing_m))
         self.min_turn_dist_m = max(0.5, float(min_turn_dist_m))
         self.turn_rad = math.radians(max(5.0, float(turn_deg)))
+        self.snap_radius_m = max(0.0, float(snap_radius_m))
         self.prefix = str(prefix).strip() or 'R'
         self.terrain = str(terrain).strip().lower() or 'flat'
         self.bidirectional = bool(bidirectional)
         self.last_node_id: Optional[str] = None
         self.last_pose: Optional[Tuple[float, float, float]] = None
         self.seq: int = 0
+        self._recent_nodes: List[str] = []
+        self.last_event: str = ''
 
     def start(
         self,
         graph: TopoGraph,
         prefix: Optional[str] = None,
         spacing_m: Optional[float] = None,
+        snap_radius_m: Optional[float] = None,
         terrain: Optional[str] = None,
         bidirectional: Optional[bool] = None,
         connect_from: Optional[str] = None,
@@ -76,6 +81,8 @@ class TeachRecorderHelper:
             self.prefix = str(prefix).strip()
         if spacing_m is not None and float(spacing_m) >= 1.0:
             self.spacing_m = float(spacing_m)
+        if snap_radius_m is not None and float(snap_radius_m) >= 0.0:
+            self.snap_radius_m = float(snap_radius_m)
         if terrain is not None and str(terrain).strip():
             self.terrain = str(terrain).strip().lower()
         if bidirectional is not None:
@@ -90,10 +97,13 @@ class TeachRecorderHelper:
                     max_idx = max(max_idx, int(tail))
         self.seq = max_idx
         self.active = True
+        self._recent_nodes = []
+        self.last_event = ''
         if connect_from and connect_from in graph.nodes:
             n = graph.nodes[connect_from]
             self.last_node_id = connect_from
             self.last_pose = (n['x'], n['y'], float(n.get('yaw', 0.0)))
+            self._recent_nodes.append(connect_from)
         else:
             self.last_node_id = None
             self.last_pose = None
@@ -101,14 +111,54 @@ class TeachRecorderHelper:
     def stop(self) -> None:
         self.active = False
 
+    def _find_snap_node(
+        self,
+        graph: TopoGraph,
+        x: float,
+        y: float,
+        exclude_ids: set,
+    ) -> Optional[Tuple[str, float]]:
+        if self.snap_radius_m <= 0.0 or not graph.nodes:
+            return None
+        best_id: Optional[str] = None
+        best_dist = float('inf')
+        for nid, n in graph.nodes.items():
+            if nid in exclude_ids:
+                continue
+            d = math.hypot(float(n['x']) - x, float(n['y']) - y)
+            if d <= self.snap_radius_m and d < best_dist:
+                best_dist = d
+                best_id = nid
+        if best_id is None:
+            return None
+        return (best_id, best_dist)
+
     def feed_pose(
         self, graph: TopoGraph, x: float, y: float, yaw: float, force: bool = False
     ) -> Optional[str]:
-        """Drop a node & edge if movement/turn threshold is met. Returns new node id or None."""
+        """Drop or auto-snap a node & edge if threshold is met. Returns node id or None."""
         if not self.active:
             return None
         if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(yaw)):
             return None
+
+        # 1. Start of a recording/append session: auto-snap to nearby existing junction
+        if self.last_node_id is None:
+            snap = self._find_snap_node(graph, x, y, exclude_ids=set())
+            if snap is not None:
+                snap_id, _ = snap
+                sn = graph.nodes[snap_id]
+                self.last_node_id = snap_id
+                self.last_pose = (float(sn['x']), float(sn['y']), float(yaw))
+                self._recent_nodes.append(snap_id)
+                self.last_event = 'snapped_start'
+                return snap_id
+
+        # Avoid dropping a redundant final node right on top of the previous node on stop
+        if force and self.last_pose is not None:
+            dist_from_last = math.hypot(x - self.last_pose[0], y - self.last_pose[1])
+            if dist_from_last < 0.5:
+                return None
 
         should_drop = force or (self.last_pose is None)
         if not should_drop and self.last_pose is not None:
@@ -119,9 +169,41 @@ class TeachRecorderHelper:
             elif dist >= self.min_turn_dist_m and _angle_diff(yaw, lyaw) >= self.turn_rad:
                 should_drop = True
 
+        # Also check loop-closure / intersection auto-snap when moving past min_turn_dist_m
+        snap_merge_id: Optional[str] = None
+        if self.last_node_id is not None and self.snap_radius_m > 0.0 and self.last_pose is not None:
+            dist_from_last = math.hypot(x - self.last_pose[0], y - self.last_pose[1])
+            if force or dist_from_last >= self.min_turn_dist_m:
+                exclude = set(self._recent_nodes[-2:])
+                exclude.add(self.last_node_id)
+                snap = self._find_snap_node(graph, x, y, exclude_ids=exclude)
+                if snap is not None:
+                    snap_merge_id = snap[0]
+                    should_drop = True
+
         if not should_drop:
             return None
 
+        # 2. Auto-merge / auto-close loop into existing junction within snap_radius_m
+        if snap_merge_id is not None and snap_merge_id in graph.nodes:
+            if self.last_node_id is not None and self.last_node_id in graph.nodes:
+                graph.upsert_edge(
+                    {
+                        'from': self.last_node_id,
+                        'to': snap_merge_id,
+                        'bidirectional': self.bidirectional,
+                        'enabled': True,
+                        'terrain': self.terrain,
+                    }
+                )
+            sn = graph.nodes[snap_merge_id]
+            self.last_node_id = snap_merge_id
+            self.last_pose = (float(sn['x']), float(sn['y']), float(yaw))
+            self._recent_nodes.append(snap_merge_id)
+            self.last_event = 'snapped_merge'
+            return snap_merge_id
+
+        # 3. Normal new node drop
         self.seq += 1
         new_id = '%s%03d' % (self.prefix, self.seq)
         while new_id in graph.nodes:
@@ -150,6 +232,8 @@ class TeachRecorderHelper:
             )
         self.last_node_id = new_id
         self.last_pose = (float(x), float(y), float(yaw))
+        self._recent_nodes.append(new_id)
+        self.last_event = 'dropped'
         return new_id
 
 
@@ -163,6 +247,7 @@ if _ROS_AVAILABLE:
             self.declare_parameter('frame_id', 'map')
             self.declare_parameter('record_spacing_m', 10.0)
             self.declare_parameter('record_turn_deg', 28.0)
+            self.declare_parameter('record_snap_radius_m', 3.0)
             self.declare_parameter('max_leg_length_m', 14.0)
             self.declare_parameter('max_snap_dist_m', 25.0)
 
@@ -184,6 +269,7 @@ if _ROS_AVAILABLE:
             self.recorder = TeachRecorderHelper(
                 spacing_m=float(self.get_parameter('record_spacing_m').value),
                 turn_deg=float(self.get_parameter('record_turn_deg').value),
+                snap_radius_m=float(self.get_parameter('record_snap_radius_m').value),
             )
 
             self._load_store()
@@ -316,9 +402,20 @@ if _ROS_AVAILABLE:
                 new_id = self.recorder.feed_pose(self.graph, x, y, yaw, force=False)
                 if new_id is not None:
                     self._save_and_publish()
-                    self.get_logger().info(
-                        'Topo recorded node %s at (%.2f, %.2f)' % (new_id, x, y)
-                    )
+                    if self.recorder.last_event == 'snapped_merge':
+                        self.get_logger().info(
+                            'Topo auto-snapped/closed junction -> %s at (%.2f, %.2f)'
+                            % (new_id, x, y)
+                        )
+                    elif self.recorder.last_event == 'snapped_start':
+                        self.get_logger().info(
+                            'Topo auto-snapped start to existing node %s at (%.2f, %.2f)'
+                            % (new_id, x, y)
+                        )
+                    else:
+                        self.get_logger().info(
+                            'Topo recorded node %s at (%.2f, %.2f)' % (new_id, x, y)
+                        )
 
         def _on_cmd(self, msg: String) -> None:
             req_id = ''
@@ -392,6 +489,7 @@ if _ROS_AVAILABLE:
                         self.graph,
                         prefix=payload.get('prefix'),
                         spacing_m=payload.get('spacing_m'),
+                        snap_radius_m=payload.get('snap_radius_m'),
                         terrain=payload.get('terrain'),
                         bidirectional=payload.get('bidirectional'),
                         connect_from=payload.get('connect_from'),
@@ -409,7 +507,8 @@ if _ROS_AVAILABLE:
                         req_id,
                         op,
                         True,
-                        'recording started (first=%s)' % (dropped or 'waiting_pose'),
+                        'recording started (first=%s, event=%s)'
+                        % (dropped or 'waiting_pose', self.recorder.last_event or 'init'),
                     )
                     return
 

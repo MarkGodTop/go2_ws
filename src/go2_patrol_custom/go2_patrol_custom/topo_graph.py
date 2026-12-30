@@ -418,6 +418,161 @@ class TopoGraph:
         return cls(nodes=nodes, edges=edges)
 
 
+def _collect_inflated_keepout_vertices(
+    keepout_zones: Sequence[Dict[str, Any]],
+    keepout_margin_m: float,
+    extra_clearance_m: float = 0.55,
+) -> List[Tuple[float, float]]:
+    """Generate outward-inflated corner waypoints around keepout polygons for local bypass."""
+    offset_m = max(0.30, float(keepout_margin_m) + float(extra_clearance_m))
+    candidates: List[Tuple[float, float]] = []
+
+    for zone in keepout_zones:
+        if not isinstance(zone, dict):
+            continue
+        raw_pts = zone.get('points', [])
+        if not isinstance(raw_pts, (list, tuple)) or len(raw_pts) < 3:
+            continue
+        pts: List[Tuple[float, float]] = []
+        for p in raw_pts:
+            if isinstance(p, (list, tuple)) and len(p) >= 2:
+                px, py = float(p[0]), float(p[1])
+                if math.isfinite(px) and math.isfinite(py):
+                    pts.append((px, py))
+        n = len(pts)
+        if n < 3:
+            continue
+
+        # Normalize winding to CCW so outward normal of edge (u -> v) is (dy, -dx)
+        area2 = 0.0
+        for i in range(n):
+            x0, y0 = pts[i]
+            x1, y1 = pts[(i + 1) % n]
+            area2 += x0 * y1 - x1 * y0
+        if abs(area2) < 1e-6:
+            continue
+        if area2 < 0.0:
+            pts.reverse()
+
+        for i in range(n):
+            px0, py0 = pts[(i - 1) % n]
+            vx, vy = pts[i]
+            px1, py1 = pts[(i + 1) % n]
+
+            e1x, e1y = vx - px0, vy - py0
+            e2x, e2y = px1 - vx, py1 - vy
+            l1 = math.hypot(e1x, e1y)
+            l2 = math.hypot(e2x, e2y)
+            if l1 < 1e-6 or l2 < 1e-6:
+                continue
+            e1x, e1y = e1x / l1, e1y / l1
+            e2x, e2y = e2x / l2, e2y / l2
+
+            # Outward normals for CCW polygon
+            n1x, n1y = e1y, -e1x
+            n2x, n2y = e2y, -e2x
+            bx, by = n1x + n2x, n1y + n2y
+            blen = math.hypot(bx, by)
+            if blen < 1e-6:
+                bx, by = n1x, n1y
+            else:
+                bx, by = bx / blen, by / blen
+
+            cos_half = max(0.35, bx * n1x + by * n1y)
+            d = min(offset_m / cos_half, offset_m * 2.4)
+            cx = vx + bx * d
+            cy = vy + by * d
+            if point_near_any_zone(cx, cy, keepout_zones, margin_m=keepout_margin_m + 0.05) is None:
+                candidates.append((cx, cy))
+
+    return candidates
+
+
+def _find_keepout_bypass_polyline(
+    start_xy: Tuple[float, float],
+    target_xy: Tuple[float, float],
+    keepout_zones: Sequence[Dict[str, Any]],
+    keepout_margin_m: float,
+    max_bypass_extra_m: float = 12.0,
+    max_detour_ratio: float = 1.65,
+) -> Optional[List[Tuple[float, float]]]:
+    """Find a short keepout-free visibility-graph detour around small keepout islands.
+
+    Returns a polyline `[start, ..., target]` if a safe compact bypass exists within
+    the detour budget, otherwise None (e.g. giant pond requiring a recorded topo_graph).
+    """
+    sx, sy = start_xy
+    tx, ty = target_xy
+    direct_dist = math.hypot(tx - sx, ty - sy)
+    if direct_dist < 1e-3:
+        return [start_xy, target_xy]
+
+    # Never bypass if target itself is inside/too close to a keepout zone
+    if point_near_any_zone(tx, ty, keepout_zones, margin_m=keepout_margin_m) is not None:
+        return None
+
+    candidates = _collect_inflated_keepout_vertices(keepout_zones, keepout_margin_m)
+    if not candidates:
+        return None
+
+    # Keep candidates within a reasonable bounding corridor around start->target
+    max_total_len = min(direct_dist + max(1.0, float(max_bypass_extra_m)), direct_dist * float(max_detour_ratio))
+    filtered: List[Tuple[float, float]] = []
+    for cx, cy in candidates:
+        if math.hypot(cx - sx, cy - sy) + math.hypot(tx - cx, ty - cy) <= max_total_len + 2.0:
+            filtered.append((cx, cy))
+    if not filtered:
+        return None
+
+    # Cap node count for predictable <1ms latency even with many polygons
+    if len(filtered) > 48:
+        filtered.sort(key=lambda p: math.hypot(p[0] - sx, p[1] - sy) + math.hypot(tx - p[0], ty - p[1]))
+        filtered = filtered[:48]
+
+    pts = [start_xy] + filtered + [target_xy]
+    n_pts = len(pts)
+    goal_idx = n_pts - 1
+
+    dist_map: Dict[int, float] = {0: 0.0}
+    prev_map: Dict[int, int] = {}
+    pq: List[Tuple[float, int]] = [(0.0, 0)]
+
+    while pq:
+        cur_d, u = heapq.heappop(pq)
+        if cur_d > dist_map.get(u, float('inf')) + 1e-9:
+            continue
+        if cur_d > max_total_len + 1e-6:
+            break
+        if u == goal_idx:
+            break
+        ux, uy = pts[u]
+        for v in range(1, n_pts):
+            if v == u:
+                continue
+            vx, vy = pts[v]
+            seg_d = math.hypot(vx - ux, vy - uy)
+            nd = cur_d + seg_d
+            if nd >= dist_map.get(v, float('inf')) - 1e-9 or nd > max_total_len + 1e-6:
+                continue
+            if segment_violates_keepout(ux, uy, vx, vy, keepout_zones, margin_m=keepout_margin_m):
+                continue
+            dist_map[v] = nd
+            prev_map[v] = u
+            heapq.heappush(pq, (nd, v))
+
+    if goal_idx not in prev_map:
+        return None
+
+    path_indices: List[int] = []
+    cur = goal_idx
+    while cur != 0:
+        path_indices.append(cur)
+        cur = prev_map[cur]
+    path_indices.append(0)
+    path_indices.reverse()
+    return [pts[idx] for idx in path_indices]
+
+
 def build_direct_segmented_legs(
     start_xy: Tuple[float, float],
     target_xy: Tuple[float, float],
@@ -428,34 +583,72 @@ def build_direct_segmented_legs(
     keepout_margin_m: float = 0.50,
     min_leg_timeout_sec: float = 30.0,
     nominal_speed_mps: float = 0.30,
+    allow_keepout_bypass: bool = True,
+    max_bypass_extra_m: float = 12.0,
+    max_detour_ratio: float = 1.65,
 ) -> Tuple[Optional[List[Dict[str, Any]]], str]:
-    """Densify a long straight-line goal into <= max_leg_length_m rolling-window legs.
+    """Densify a long goal into <= max_leg_length_m rolling-window legs.
 
-    Rejects the direct line if any sampled point crosses a keepout polygon (+ margin).
+    If the straight line crosses a small keepout island and `allow_keepout_bypass`
+    is True, automatically computes a compact keepout-free visibility-graph bypass
+    around the polygon corners; rejects large impassable detours (e.g. across a
+    40m pond) with `PATH_CROSSES_KEEPOUT`.
     """
     sx, sy = float(start_xy[0]), float(start_xy[1])
     tx, ty = float(target_xy[0]), float(target_xy[1])
+
+    polyline: List[Tuple[float, float]] = [(sx, sy), (tx, ty)]
+    terrain_tag = 'direct'
+
     if keepout_zones and segment_violates_keepout(
         sx, sy, tx, ty, keepout_zones, margin_m=keepout_margin_m
     ):
-        return (None, 'PATH_CROSSES_KEEPOUT')
+        bypass = (
+            _find_keepout_bypass_polyline(
+                start_xy=(sx, sy),
+                target_xy=(tx, ty),
+                keepout_zones=keepout_zones,
+                keepout_margin_m=keepout_margin_m,
+                max_bypass_extra_m=max_bypass_extra_m,
+                max_detour_ratio=max_detour_ratio,
+            )
+            if allow_keepout_bypass
+            else None
+        )
+        if bypass is None:
+            return (None, 'PATH_CROSSES_KEEPOUT')
+        polyline = bypass
+        terrain_tag = 'direct_bypass'
 
-    total_dist = math.hypot(tx - sx, ty - sy)
     max_seg = max(2.0, float(max_leg_length_m))
     eff_speed = max(0.10, float(nominal_speed_mps))
-    n_sub = max(1, int(math.ceil(total_dist / max_seg)))
-    heading = math.atan2(ty - sy, tx - sx) if total_dist > 1e-3 else float(target_yaw)
 
+    raw_points: List[Tuple[float, float, float, float]] = []
+    for seg_idx in range(len(polyline) - 1):
+        ax, ay = polyline[seg_idx]
+        bx, by = polyline[seg_idx + 1]
+        seg_dist = math.hypot(bx - ax, by - ay)
+        if seg_dist < 1e-3 and seg_idx < len(polyline) - 2:
+            continue
+        n_sub = max(1, int(math.ceil(seg_dist / max_seg)))
+        heading = math.atan2(by - ay, bx - ax) if seg_dist > 1e-3 else float(target_yaw)
+        sub_dist = seg_dist / float(n_sub)
+        for sub_i in range(1, n_sub + 1):
+            t = sub_i / float(n_sub)
+            lx = ax + t * (bx - ax)
+            ly = ay + t * (by - ay)
+            raw_points.append((lx, ly, heading, sub_dist))
+
+    if not raw_points:
+        raw_points.append((tx, ty, float(target_yaw), 0.0))
+
+    total_legs = len(raw_points)
     legs: List[Dict[str, Any]] = []
-    for sub_i in range(1, n_sub + 1):
-        t = sub_i / float(n_sub)
-        lx = sx + t * (tx - sx)
-        ly = sy + t * (ty - sy)
-        is_final = sub_i == n_sub
+    for idx, (lx, ly, heading, sub_dist) in enumerate(raw_points, start=1):
+        is_final = idx == total_legs
         lyaw = float(target_yaw) if is_final else heading
-        sub_dist = total_dist / float(n_sub)
         timeout = max(float(min_leg_timeout_sec), sub_dist / eff_speed + 25.0)
-        leg_label = label if is_final else ('%s#%d/%d' % (label, sub_i, n_sub))
+        leg_label = label if is_final else ('%s#%d/%d' % (label, idx, total_legs))
         legs.append(
             {
                 'label': leg_label,
@@ -466,7 +659,7 @@ def build_direct_segmented_legs(
                 'is_transit': not is_final,
                 'dist_m': round(sub_dist, 2),
                 'timeout_sec': round(timeout, 1),
-                'terrain': 'direct',
+                'terrain': terrain_tag,
             }
         )
     return (legs, 'OK')
