@@ -132,7 +132,7 @@ class RadialGroundSegmenter:
         max_slope_deg: float = 22.0,
         obstacle_min_height: float = 0.16,
         obstacle_max_height: float = 1.65,
-        ground_quantile: float = 0.15,
+        ground_quantile: float = 0.25,
         min_cell_points: int = 2,
         voxel_leaf_m: float = 0.08,
     ) -> None:
@@ -262,9 +262,7 @@ class RadialGroundSegmenter:
             lo = prev_z - max_ring_step_dz
             hi = prev_z + max_ring_step_dz
             # Clamp candidate so a wall/curb without ground hits in a ring cannot pull ground up
-            clamped = np.clip(np.where(has_cand, cand, prev_z), lo, hi)
-            # Blend slightly with previous ring for stability against sparse L2 noise
-            ring_z = np.where(has_cand, 0.75 * clamped + 0.25 * prev_z, prev_z)
+            ring_z = np.clip(np.where(has_cand, cand, prev_z), lo, hi)
             est_grid[:, ring] = ring_z
             prev_z = ring_z
 
@@ -275,7 +273,16 @@ class RadialGroundSegmenter:
             + 0.20 * np.roll(est_grid, -1, axis=0)
         )
 
-        point_gz = smooth_grid[sector_idx, ring_idx]
+        # Linearly interpolate ground elevation radially between adjacent ring centers
+        # so points near a ring's far edge on uphill/downhill slopes never leak as false obstacles.
+        u = np.clip(r / self.ring_step_m - 0.5, 0.0, float(self.num_rings - 1))
+        r0 = np.floor(u).astype(np.int32)
+        r1 = np.minimum(r0 + 1, self.num_rings - 1)
+        frac = (u - r0).astype(np.float32)
+        point_gz = (
+            (1.0 - frac) * smooth_grid[sector_idx, r0]
+            + frac * smooth_grid[sector_idx, r1]
+        )
         rel_h = z - point_gz
 
         obs_mask = (rel_h >= self.obstacle_min_height) & (rel_h <= self.obstacle_max_height)
