@@ -387,6 +387,7 @@ if _ROS_AVAILABLE:
             self.tf_listener = TransformListener(self.tf_buffer, self)
 
             self._primary_window: Deque[np.ndarray] = deque(maxlen=self.max_clouds)
+            self._primary_window_frame: str = ''
             self._aux_points: Optional[np.ndarray] = None
             self._aux_stamp_sec: float = 0.0
             self._tf_warn_count: int = 0
@@ -435,17 +436,14 @@ if _ROS_AVAILABLE:
         def _now_sec(self) -> float:
             return self.get_clock().now().nanoseconds * 1e-9
 
-        def _cloud_to_target_xyz(self, msg: PointCloud2) -> Optional[np.ndarray]:
-            extracted = extract_xyz_from_pointcloud2(msg)
-            if extracted is None:
-                return None
-            x, y, z = extracted
-            xyz = np.column_stack((x, y, z)).astype(np.float32, copy=False)
-            src_frame = (msg.header.frame_id or '').strip()
-            if not src_frame or src_frame == self.target_frame:
+        def _transform_frame_to_target(
+            self, xyz: np.ndarray, src_frame: str
+        ) -> Optional[np.ndarray]:
+            frame = (src_frame or '').strip()
+            if not frame or frame == self.target_frame:
                 return xyz
             try:
-                tf_msg = self.tf_buffer.lookup_transform(self.target_frame, src_frame, Time())
+                tf_msg = self.tf_buffer.lookup_transform(self.target_frame, frame, Time())
                 tr = tf_msg.transform.translation
                 rot = tf_msg.transform.rotation
                 return transform_xyz(
@@ -457,9 +455,17 @@ if _ROS_AVAILABLE:
                 self._tf_warn_count += 1
                 if self._tf_warn_count == 1 or (self._tf_warn_count % 50) == 0:
                     self.get_logger().warn(
-                        'Waiting for TF %s <- %s (%s)' % (self.target_frame, src_frame, exc)
+                        'Waiting for TF %s <- %s (%s)' % (self.target_frame, frame, exc)
                     )
                 return None
+
+        def _cloud_to_target_xyz(self, msg: PointCloud2) -> Optional[np.ndarray]:
+            extracted = extract_xyz_from_pointcloud2(msg)
+            if extracted is None:
+                return None
+            x, y, z = extracted
+            xyz = np.column_stack((x, y, z)).astype(np.float32, copy=False)
+            return self._transform_frame_to_target(xyz, msg.header.frame_id)
 
         def _on_aux_cloud(self, msg: PointCloud2) -> None:
             xyz = self._cloud_to_target_xyz(msg)
@@ -468,19 +474,51 @@ if _ROS_AVAILABLE:
                 self._aux_stamp_sec = self._now_sec()
 
         def _on_primary_cloud(self, msg: PointCloud2) -> None:
-            xyz = self._cloud_to_target_xyz(msg)
-            if xyz is None:
+            extracted = extract_xyz_from_pointcloud2(msg)
+            if extracted is None:
                 return
+            x, y, z = extracted
+            raw_xyz = np.column_stack((x, y, z)).astype(np.float32, copy=False)
+            src_frame = (msg.header.frame_id or '').strip()
 
-            self._primary_window.append(xyz)
-            chunks = list(self._primary_window)
+            # When incoming cloud is in a fixed world/odom frame (e.g. Go2 L2 /utlidar/cloud_deskewed),
+            # accumulate frames in that world frame first, then transform once using latest TF to
+            # eliminate motion smear during fast walking or turning.
+            if src_frame and src_frame in ('odom', 'map'):
+                if self._primary_window_frame != src_frame:
+                    self._primary_window.clear()
+                    self._primary_window_frame = src_frame
+                self._primary_window.append(raw_xyz)
+                accum_world = (
+                    np.vstack(list(self._primary_window))
+                    if len(self._primary_window) > 1
+                    else self._primary_window[0]
+                )
+                primary_body = self._transform_frame_to_target(accum_world, src_frame)
+                if primary_body is None:
+                    return
+            else:
+                xyz_body = self._transform_frame_to_target(raw_xyz, src_frame)
+                if xyz_body is None:
+                    return
+                if self._primary_window_frame != self.target_frame:
+                    self._primary_window.clear()
+                    self._primary_window_frame = self.target_frame
+                self._primary_window.append(xyz_body)
+                primary_body = (
+                    np.vstack(list(self._primary_window))
+                    if len(self._primary_window) > 1
+                    else self._primary_window[0]
+                )
+
             if (
                 self._aux_points is not None
                 and (self._now_sec() - self._aux_stamp_sec) <= self.aux_max_age_sec
             ):
-                chunks.append(self._aux_points)
+                merged = np.vstack((primary_body, self._aux_points))
+            else:
+                merged = primary_body
 
-            merged = np.vstack(chunks) if len(chunks) > 1 else chunks[0]
             obstacles, _ = self.segmenter.segment(merged)
 
             # Stamp with host clock to eliminate /utlidar/cloud_deskewed clock offset

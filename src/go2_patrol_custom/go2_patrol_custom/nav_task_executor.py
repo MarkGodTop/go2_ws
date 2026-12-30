@@ -32,7 +32,7 @@ from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPo
 from std_msgs.msg import String
 
 from go2_patrol_custom.geometry_utils import point_near_any_zone
-from go2_patrol_custom.topo_graph import TopoGraph
+from go2_patrol_custom.topo_graph import TopoGraph, build_direct_segmented_legs
 
 
 class NavTaskExecutor(Node):
@@ -51,6 +51,7 @@ class NavTaskExecutor(Node):
         self.declare_parameter('topo_max_leg_length_m', 14.0)
         self.declare_parameter('topo_max_snap_dist_m', 25.0)
         self.declare_parameter('topo_pass_through_radius_m', 1.2)
+        self.declare_parameter('max_direct_goal_dist_m', 0.0)
 
         self.action_name = str(self.get_parameter('action_name').value)
         self.frame_id = str(self.get_parameter('frame_id').value).strip() or 'map'
@@ -79,6 +80,9 @@ class NavTaskExecutor(Node):
         )
         self.topo_pass_through_radius_m = max(
             0.0, float(self.get_parameter('topo_pass_through_radius_m').value)
+        )
+        self.max_direct_goal_dist_m = max(
+            0.0, float(self.get_parameter('max_direct_goal_dist_m').value)
         )
 
         latched_qos = QoSProfile(
@@ -766,10 +770,81 @@ class NavTaskExecutor(Node):
         )
         self._dispatch_current_route_leg()
 
+    def _maybe_start_auto_segmented_direct(
+        self,
+        task_id: str,
+        label: str,
+        tx: float,
+        ty: float,
+        yaw: float,
+        frame_id: str,
+    ) -> Optional[bool]:
+        """If outdoor rolling mode (`max_direct_goal_dist_m > 0`) and target exceeds
+        rolling window reach, auto-segment into <= max_direct_goal_dist_m legs.
+
+        Returns None if direct single-goal dispatch should be used instead;
+        returns True/False if handled here.
+        """
+        if (
+            self.max_direct_goal_dist_m <= 0.0
+            or frame_id != self.frame_id
+            or self.robot_pose is None
+        ):
+            return None
+        dist = math.hypot(tx - self.robot_pose[0], ty - self.robot_pose[1])
+        if dist <= self.max_direct_goal_dist_m:
+            return None
+
+        legs, reason = build_direct_segmented_legs(
+            start_xy=(self.robot_pose[0], self.robot_pose[1]),
+            target_xy=(tx, ty),
+            target_yaw=yaw,
+            label=label,
+            max_leg_length_m=self.max_direct_goal_dist_m,
+            keepout_zones=self.keepout_zones,
+            keepout_margin_m=self.keepout_safety_margin_m,
+        )
+        if legs is None or not legs:
+            self.get_logger().warn(
+                'Direct segmented goal %s -> %s (%.1fm) rejected: %s'
+                % (task_id, label, dist, reason)
+            )
+            self._publish_status(
+                task_id=task_id,
+                waypoint_name=label,
+                state='FAILED',
+                reason=reason,
+                distance_remaining=0.0,
+                elapsed_sec=0.0,
+            )
+            return False
+
+        self.route_active = True
+        self.route_task_id = task_id
+        self.route_target_label = label
+        self.route_legs = legs
+        self.route_leg_index = 0
+        self.route_handoff_in_flight = False
+        self.get_logger().info(
+            'Auto-segmented long outdoor goal %s -> %s (%.1fm -> %d legs)'
+            % (task_id, label, dist, len(legs))
+        )
+        self._dispatch_current_route_leg()
+        return True
+
     def _handle_goto(self, payload: Dict[str, Any]) -> None:
         task_id = str(payload.get('task_id', '')).strip() or ('goto_%d' % int(time.time() * 1000))
         wp_name = str(payload.get('waypoint_name', '')).strip()
         timeout_sec = self._parse_timeout_sec(payload)
+
+        # In outdoor rolling mode, prefer topological route if a matching topo node exists
+        if (
+            self.max_direct_goal_dist_m > 0.0
+            and self.robot_pose is not None
+            and self.topo_graph.resolve_node_id(wp_name) is not None
+        ):
+            self._handle_goto_node({'task_id': task_id, 'node_id': wp_name})
+            return
 
         wp = self.waypoints_by_name.get(wp_name)
         if wp is None:
@@ -784,12 +859,21 @@ class NavTaskExecutor(Node):
             )
             return
 
+        tx = float(wp['x'])
+        ty = float(wp['y'])
+        yaw = float(wp.get('yaw', 0.0))
+        handled = self._maybe_start_auto_segmented_direct(
+            task_id, wp_name, tx, ty, yaw, self.frame_id
+        )
+        if handled is not None:
+            return
+
         self._dispatch_goal(
             task_id=task_id,
             label=wp_name,
-            tx=float(wp['x']),
-            ty=float(wp['y']),
-            yaw=float(wp.get('yaw', 0.0)),
+            tx=tx,
+            ty=ty,
+            yaw=yaw,
             timeout_sec=timeout_sec,
             frame_id=self.frame_id,
         )
@@ -828,6 +912,12 @@ class NavTaskExecutor(Node):
         frame_id = str(payload.get('frame_id', self.frame_id)).strip() or self.frame_id
         label = raw_label or ('(%.2f, %.2f)' % (tx, ty))
         timeout_sec = self._parse_timeout_sec(payload)
+
+        handled = self._maybe_start_auto_segmented_direct(
+            task_id, label, tx, ty, yaw, frame_id
+        )
+        if handled is not None:
+            return
 
         self._dispatch_goal(
             task_id=task_id,

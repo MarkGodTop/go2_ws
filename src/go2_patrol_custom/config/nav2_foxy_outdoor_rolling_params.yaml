@@ -126,7 +126,7 @@ local_costmap:
         z_voxels: 16
         max_obstacle_height: 1.80
         mark_threshold: 0
-        observation_sources: obstacle_cloud keepout_cloud
+        observation_sources: obstacle_cloud scan_clearing keepout_cloud
         obstacle_cloud:
           topic: /perception/obstacle_cloud
           max_obstacle_height: 1.80
@@ -134,6 +134,17 @@ local_costmap:
           clearing: True
           marking: True
           data_type: "PointCloud2"
+          observation_persistence: 0.0
+          obstacle_range: 7.0
+          raytrace_range: 8.0
+        scan_clearing:
+          topic: /scan
+          max_obstacle_height: 1.80
+          min_obstacle_height: -0.6
+          clearing: True
+          marking: False
+          inf_is_valid: True
+          data_type: "LaserScan"
           observation_persistence: 0.0
           obstacle_range: 7.0
           raytrace_range: 8.0
@@ -171,7 +182,7 @@ global_costmap:
       obstacle_layer:
         plugin: "nav2_costmap_2d::ObstacleLayer"
         enabled: True
-        observation_sources: obstacle_cloud keepout_cloud
+        observation_sources: obstacle_cloud scan_clearing keepout_cloud
         obstacle_cloud:
           topic: /perception/obstacle_cloud
           max_obstacle_height: 1.80
@@ -179,6 +190,17 @@ global_costmap:
           clearing: True
           marking: True
           data_type: "PointCloud2"
+          observation_persistence: 0.0
+          obstacle_range: 12.0
+          raytrace_range: 14.0
+        scan_clearing:
+          topic: /scan
+          max_obstacle_height: 1.80
+          min_obstacle_height: -0.6
+          clearing: True
+          marking: False
+          inf_is_valid: True
+          data_type: "LaserScan"
           observation_persistence: 0.0
           obstacle_range: 12.0
           raytrace_range: 14.0
@@ -190,8 +212,8 @@ global_costmap:
           marking: True
           data_type: "PointCloud2"
           observation_persistence: 0.0
-          obstacle_range: 22.0
-          raytrace_range: 24.0
+          obstacle_range: 28.0
+          raytrace_range: 29.0
       inflation_layer:
         plugin: "nav2_costmap_2d::InflationLayer"
         cost_scaling_factor: 3.5

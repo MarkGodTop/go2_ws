@@ -47,6 +47,7 @@ stop_pid_file() {
 # 1. Pause patrol & stop launch trees cleanly
 stop_pid_file "patrol"
 stop_pid_file "mapping"
+rm -f "${LOG_DIR}/patrol.mode"
 
 # 2. Clean up any stray ROS 2 nodes started by this stack
 STRAY_PATTERNS=(
@@ -54,6 +55,7 @@ STRAY_PATTERNS=(
   "topo_route_manager"
   "map_assets_manager"
   "nav_task_executor"
+  "um982_rtk_driver"
   "rtk_fix_gate"
   "navsat_transform_node"
   "ekf_node"

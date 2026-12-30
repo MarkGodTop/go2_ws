@@ -504,9 +504,9 @@
     .log-drawer.open {
       display: flex;
       flex-direction: column;
-      height: 240px;
-      max-height: 36vh;
-      min-height: 140px;
+      height: 280px;
+      max-height: 44vh;
+      min-height: 160px;
       background: var(--bg-panel);
       border-top: 1px solid var(--border);
       flex-shrink: 0;
@@ -520,6 +520,41 @@
       flex-wrap: wrap;
       padding: 6px 10px;
       border-bottom: 1px solid var(--border);
+    }
+
+    .log-subbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 5px 10px;
+      background: rgba(15, 23, 42, 0.7);
+      border-bottom: 1px solid var(--border);
+      font-size: 11px;
+    }
+
+    .log-chip {
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--bg-app);
+      color: var(--text-muted);
+      font-size: 11px;
+      cursor: pointer;
+      user-select: none;
+    }
+
+    .log-chip:hover {
+      color: var(--text-main);
+      border-color: var(--accent);
+    }
+
+    .log-chip.active {
+      background: rgba(56, 189, 248, 0.18);
+      border-color: var(--accent);
+      color: #e0f2fe;
+      font-weight: 600;
     }
 
     .log-drawer-group {
@@ -578,6 +613,10 @@
 
     .log-line.warn {
       color: #fcd34d;
+    }
+
+    .log-line.accent {
+      color: #7dd3fc;
     }
 
     .log-empty {
@@ -1048,15 +1087,17 @@
       <div class="log-drawer-header">
         <div class="log-drawer-group">
           <select id="selLogTarget" class="log-select" title="日志源">
-            <option value="mapping" selected>mapping</option>
-            <option value="patrol">patrol</option>
-            <option value="web_monitor">web_monitor</option>
+            <option value="mapping" selected>mapping (建图)</option>
+            <option value="patrol">patrol (室内导航)</option>
+            <option value="outdoor_nav">outdoor_nav (室外大场景)</option>
+            <option value="web_monitor">web_monitor (Web服务)</option>
           </select>
+          <span id="logAutoTag" class="badge info" style="display:none;" title="已按当前运行模式自动匹配日志源">自动匹配</span>
           <span id="logFileMeta" class="log-meta">未加载</span>
         </div>
         <div class="log-drawer-group">
           <select id="selLogLevel" class="log-select" title="日志级别过滤">
-            <option value="all" selected>全部</option>
+            <option value="all" selected>全部级别</option>
             <option value="warn">WARN+</option>
             <option value="error">ERROR</option>
           </select>
@@ -1070,6 +1111,23 @@
           <button id="btnLogRefresh" class="btn">刷新</button>
           <button id="btnLogCopy" class="btn">复制</button>
           <button id="btnLogClose" class="btn">收起</button>
+        </div>
+      </div>
+      <div class="log-subbar">
+        <div class="log-drawer-group" id="logModuleChips">
+          <span style="color:var(--text-muted);">模块筛选:</span>
+          <button type="button" class="log-chip active" data-module="all">全部</button>
+          <button type="button" class="log-chip" data-module="ground_seg">地面分割</button>
+          <button type="button" class="log-chip" data-module="topo">拓扑路网</button>
+          <button type="button" class="log-chip" data-module="safety">电子围栏/安全</button>
+          <button type="button" class="log-chip" data-module="rtk">RTK/定位</button>
+          <button type="button" class="log-chip" data-module="task">任务执行</button>
+        </div>
+        <div class="log-drawer-group mono">
+          <span id="logStatProfile" class="badge">模式: --</span>
+          <span id="logStatGroundSeg" class="badge">地面分割: --</span>
+          <span id="logStatTopo" class="badge">路网: --</span>
+          <span id="logStatGeofence" class="badge">围栏/安全: --</span>
         </div>
       </div>
       <div id="logBody" class="log-body"></div>
@@ -1158,7 +1216,13 @@
       const btnToggleLogs = document.getElementById('btnToggleLogs');
       const logDrawer = document.getElementById('logDrawer');
       const selLogTarget = document.getElementById('selLogTarget');
+      const logAutoTag = document.getElementById('logAutoTag');
       const logFileMeta = document.getElementById('logFileMeta');
+      const logModuleChips = document.getElementById('logModuleChips');
+      const logStatProfile = document.getElementById('logStatProfile');
+      const logStatGroundSeg = document.getElementById('logStatGroundSeg');
+      const logStatTopo = document.getElementById('logStatTopo');
+      const logStatGeofence = document.getElementById('logStatGeofence');
       const selLogLevel = document.getElementById('selLogLevel');
       const inputLogFilter = document.getElementById('inputLogFilter');
       const selLogLines = document.getElementById('selLogLines');
@@ -1223,6 +1287,9 @@
       let logSig = '';
       let logRawLines = [];
       let logFilteredLines = [];
+      let activeLogModule = 'all';
+      let recommendedLogTarget = 'mapping';
+      let logTargetPinnedByUser = false;
       let logMeta = {
         target: 'mapping',
         exists: false,
@@ -1839,10 +1906,27 @@
         const assetsOnline = Boolean(caps.assets_manager_online);
         const executorOnline = Boolean(caps.task_executor_online);
         const slamOnline = Boolean(caps.slam_online);
+        const groundSegOnline = Boolean(caps.ground_seg_online);
+        const topoOnline = Boolean(caps.topo_manager_online);
+        const outdoorActive = Boolean(caps.outdoor_rolling_active);
+        const recLogTarget = String(caps.recommended_log_target || (slamOnline ? 'mapping' : (outdoorActive ? 'outdoor_nav' : 'patrol')));
         const mapSaving = savingMapLocal || Boolean(caps.map_saving);
 
+        recommendedLogTarget = recLogTarget;
+        if (!logTargetPinnedByUser && selLogTarget.value !== recLogTarget) {
+          selLogTarget.value = recLogTarget;
+          logMeta.target = recLogTarget;
+          if (logDrawerOpen) {
+            logEpoch += 1;
+            stopLogPolling();
+            logSig = '';
+            fetchLogTail(logEpoch, true);
+          }
+        }
+        logAutoTag.style.display = (!logTargetPinnedByUser && selLogTarget.value === recLogTarget) ? 'inline-flex' : 'none';
+
         if (assetsOnline) {
-          badgeMode.textContent = '导航控制';
+          badgeMode.textContent = outdoorActive ? '室外滚动导航' : '导航控制';
           badgeMode.className = 'badge ok';
         } else if (executorOnline) {
           badgeMode.textContent = '打点建图';
@@ -1920,10 +2004,14 @@
         const dist = Number(ts.distance_remaining || 0).toFixed(2);
         const elapsed = Number(ts.elapsed_sec || 0).toFixed(1);
         const patrolActive = Boolean(ts.patrol_active);
+        const routeActive = Boolean(ts.route_active);
+        const routeTag = routeActive
+          ? ('[路网 ' + (ts.route_leg_index || 1) + '/' + (ts.route_leg_total || 1) + '] ')
+          : '';
         const patrolTag = patrolActive
           ? ('[巡检' + (ts.patrol_loop ? '第' + (ts.patrol_lap || 1) + '圈 ' : ' ') +
              (ts.patrol_index || 1) + '/' + (ts.patrol_total || 1) + '] ')
-          : '';
+          : routeTag;
 
         if (state === 'RUNNING') {
           if (reason === 'PATROL_DWELL') {
@@ -1959,18 +2047,44 @@
 
         // Safety & RTK
         const safety = String(telemetry.safety_status || 'UNKNOWN');
+        const isHardSafetyStop = /GEOFENCE_HARD_STOP|LOC_LOST_HARD_STOP|HARD_FULL_STOP/i.test(safety);
         badgeSafety.textContent = '安全: ' + safety;
         badgeSafety.className = 'badge ' + (
           safety === 'OK' || safety === 'IDLE_WATCHDOG_ZERO' ? 'ok' :
-          (safety === 'UNKNOWN' ? '' : 'warn')
+          (isHardSafetyStop ? 'err' : (safety === 'UNKNOWN' ? '' : 'warn'))
         );
 
-        const rtkMode = (telemetry.rtk_status && telemetry.rtk_status.mode) ? String(telemetry.rtk_status.mode) : 'DISABLED';
-        badgeRtk.textContent = 'RTK: ' + rtkMode;
+        const rtkObj = telemetry.rtk_status || {};
+        const rtkMode = rtkObj.mode ? String(rtkObj.mode) : 'DISABLED';
+        const rtkSats = (typeof rtkObj.num_sats === 'number') ? (' · ' + rtkObj.num_sats + '星') : '';
+        badgeRtk.textContent = 'RTK: ' + rtkMode + (rtkMode !== 'DISABLED' ? rtkSats : '');
         badgeRtk.className = 'badge ' + (
           rtkMode === 'RTK_FIXED' ? 'ok' :
-          (rtkMode === 'RTK_FLOAT' ? 'warn' : '')
+          (rtkMode === 'DATUM_MISMATCH' ? 'err' :
+          (rtkMode === 'RTK_FLOAT' ? 'warn' : ''))
         );
+
+        // Live module status strip inside log drawer
+        logStatProfile.textContent = '模式: ' + (slamOnline ? '建图' : (outdoorActive ? '室外滚动' : (assetsOnline ? '室内导航' : '待机')));
+        logStatProfile.className = 'badge ' + (outdoorActive ? 'ok' : (assetsOnline || slamOnline ? 'info' : ''));
+
+        logStatGroundSeg.textContent = '地面分割: ' + (groundSegOnline ? '运行中' : '未启用');
+        logStatGroundSeg.className = 'badge ' + (groundSegOnline ? 'ok' : '');
+
+        const topo = telemetry.topo_summary || {};
+        const topoNodes = Number(topo.node_count || 0);
+        const topoEdges = Number(topo.edge_count || 0);
+        const topoRec = Boolean(topo.recording);
+        if (topoOnline || topoNodes > 0) {
+          logStatTopo.textContent = '路网: ' + topoNodes + '点/' + topoEdges + '边' + (topoRec ? ' · 录路中' : '');
+          logStatTopo.className = 'badge ' + (topoRec ? 'warn' : 'ok');
+        } else {
+          logStatTopo.textContent = '路网: 未启动';
+          logStatTopo.className = 'badge';
+        }
+
+        logStatGeofence.textContent = '围栏/安全: ' + safety;
+        logStatGeofence.className = badgeSafety.className;
 
         // Assets availability UI
         assetsOfflineHint.style.display = assetsOnline ? 'none' : 'block';
@@ -2745,12 +2859,23 @@
         return (n / (1024 * 1024)).toFixed(2) + ' MB';
       }
 
+      const LOG_MODULE_PATTERNS = {
+        ground_seg: /ground_segmentation_filter|obstacle_cloud|slope|radial/i,
+        topo: /topo_route_manager|topo_graph|topo recorded|topo route|topo transit|route_completed|goto_node/i,
+        safety: /cmd_vel_safety_filter|safety filter|geofence|hard_full_stop|front_stop|loc_lost/i,
+        rtk: /um982_rtk_driver|rtk_fix_gate|\brtk\b|datum_mismatch|gga|navsat_transform|ekf_filter|localization|voxel_localizer|\bamcl\b/i,
+        task: /nav_task_executor|dispatched task|patrol|navigate_to_pose|bt_navigator/i,
+      };
+
       function classifyLogLine(line) {
-        if (/\b(?:ERROR|FATAL|CRITICAL)\b|traceback \(most recent call last\)/i.test(line)) {
+        if (/\b(?:ERROR|FATAL|CRITICAL)\b|traceback \(most recent call last\)|GEOFENCE_HARD_STOP|GEOFENCE_POSE_STALE_STOP|LOC_LOST_HARD_STOP|DATUM_MISMATCH/i.test(line)) {
           return 'error';
         }
-        if (/\bWARN(?:ING)?\b/i.test(line)) {
+        if (/\bWARN(?:ING)?\b|GEOFENCE_SLOWDOWN|GEOFENCE_COAST_SLOWDOWN|GEOFENCE_RETREAT|FRONT_STOP|COASTING/i.test(line)) {
           return 'warn';
+        }
+        if (/Topo recorded|Starting topo route|Topo transit|ROUTE_COMPLETED|ground_segmentation_filter ready/i.test(line)) {
+          return 'accent';
         }
         return 'info';
       }
@@ -2765,6 +2890,9 @@
           return;
         }
         let info = logMeta.file + ' · ' + formatBytes(logMeta.size_bytes);
+        if (logRawLines.length > 0) {
+          info += ' · 显示 ' + logFilteredLines.length + '/' + logRawLines.length + ' 行';
+        }
         if (logMeta.truncated) {
           info += ' (已截断)';
         }
@@ -2779,6 +2907,7 @@
           emptyEl.className = 'log-empty';
           emptyEl.textContent = '读取日志失败: ' + logLastError;
           logBody.appendChild(emptyEl);
+          updateLogMetaUI();
           return;
         }
         if (!logMeta.exists) {
@@ -2787,11 +2916,13 @@
           emptyEl.className = 'log-empty';
           emptyEl.textContent = '暂无 ' + logMeta.target + ' 日志文件';
           logBody.appendChild(emptyEl);
+          updateLogMetaUI();
           return;
         }
 
         const level = selLogLevel.value || 'all';
         const keyword = (inputLogFilter.value || '').trim().toLowerCase();
+        const modRegex = activeLogModule !== 'all' ? LOG_MODULE_PATTERNS[activeLogModule] : null;
         const frag = document.createDocumentFragment();
         const matched = [];
 
@@ -2800,16 +2931,20 @@
           const cls = classifyLogLine(line);
           if (level === 'error' && cls !== 'error') continue;
           if (level === 'warn' && cls !== 'warn' && cls !== 'error') continue;
+          if (modRegex && !modRegex.test(line)) continue;
           if (keyword && line.toLowerCase().indexOf(keyword) === -1) continue;
 
           matched.push(line);
           const div = document.createElement('div');
-          div.className = 'log-line' + (cls === 'error' ? ' err' : (cls === 'warn' ? ' warn' : ''));
+          div.className = 'log-line' + (
+            cls === 'error' ? ' err' : (cls === 'warn' ? ' warn' : (cls === 'accent' ? ' accent' : ''))
+          );
           div.textContent = line;
           frag.appendChild(div);
         }
 
         logFilteredLines = matched;
+        updateLogMetaUI();
         if (matched.length === 0) {
           const emptyEl = document.createElement('div');
           emptyEl.className = 'log-empty';
@@ -2911,6 +3046,11 @@
         logEpoch += 1;
         stopLogPolling();
         if (logDrawerOpen) {
+          if (!logTargetPinnedByUser && recommendedLogTarget) {
+            selLogTarget.value = recommendedLogTarget;
+            logMeta.target = recommendedLogTarget;
+          }
+          logAutoTag.style.display = (!logTargetPinnedByUser && selLogTarget.value === recommendedLogTarget) ? 'inline-flex' : 'none';
           logSig = '';
           fetchLogTail(logEpoch, true);
         }
@@ -2947,6 +3087,9 @@
       });
 
       selLogTarget.addEventListener('change', function () {
+        const chosen = selLogTarget.value || 'mapping';
+        logTargetPinnedByUser = (chosen !== recommendedLogTarget);
+        logAutoTag.style.display = logTargetPinnedByUser ? 'none' : 'inline-flex';
         logEpoch += 1;
         stopLogPolling();
         logSig = '';
@@ -2954,7 +3097,7 @@
         logFilteredLines = [];
         logLastError = '';
         logMeta = {
-          target: selLogTarget.value || 'mapping',
+          target: chosen,
           exists: false,
           file: '',
           size_bytes: 0,
@@ -2964,6 +3107,19 @@
           fetchLogTail(logEpoch, true);
         }
       });
+
+      if (logModuleChips) {
+        logModuleChips.addEventListener('click', function (ev) {
+          const btn = ev.target.closest('.log-chip');
+          if (!btn) return;
+          activeLogModule = btn.dataset.module || 'all';
+          const allBtns = logModuleChips.querySelectorAll('.log-chip');
+          for (let i = 0; i < allBtns.length; i++) {
+            allBtns[i].classList.toggle('active', allBtns[i] === btn);
+          }
+          renderLogs();
+        });
+      }
 
       selLogLines.addEventListener('change', function () {
         logEpoch += 1;

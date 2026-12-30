@@ -22,7 +22,10 @@ from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:  # pragma: no cover - allow pure-Python helper tests off-robot
+    np = None  # type: ignore[assignment]
 
 from go2_patrol_custom.geometry_utils import quaternion_to_yaw, validate_polygon
 
@@ -55,7 +58,7 @@ except ImportError:
 _PNG_SIGNATURE = b'\x89PNG\r\n\x1a\n'
 _MAX_POST_BYTES = 1024 * 1024  # 1 MB
 _MAP_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
-_LOG_TARGETS = ('mapping', 'patrol', 'web_monitor')
+_LOG_TARGETS = ('mapping', 'patrol', 'outdoor_nav', 'web_monitor')
 _LOG_DEFAULT_LINES = 200
 _LOG_MIN_LINES = 10
 _LOG_MAX_LINES = 1000
@@ -497,6 +500,58 @@ def read_latest_log_tail(
     }
 
 
+def detect_active_log_target(
+    ws_root: Optional[str],
+    slam_online: bool = False,
+    ground_seg_online: bool = False,
+    nav_online: bool = False,
+) -> str:
+    """Auto-detect the most relevant runtime log target for the Web log drawer."""
+    if slam_online:
+        return 'mapping'
+    if ground_seg_online:
+        return 'outdoor_nav'
+
+    logs_dir = os.path.join(ws_root, 'logs') if ws_root else ''
+    mode_file = os.path.join(logs_dir, 'patrol.mode') if logs_dir else ''
+    if mode_file and os.path.isfile(mode_file):
+        try:
+            with open(mode_file, 'r', encoding='utf-8') as f:
+                raw_mode = f.read().strip()
+            if raw_mode in ('outdoor_nav', 'patrol'):
+                return raw_mode
+        except OSError:
+            pass
+
+    if nav_online:
+        return 'patrol'
+
+    # Fallback: pick whichever of outdoor_nav / patrol / mapping has the most recent log file
+    if logs_dir and os.path.isdir(logs_dir):
+        best_target = ''
+        best_mtime = -1
+        for cand in ('outdoor_nav', 'patrol', 'mapping'):
+            pat = re.compile(r'^%s_\d{8}_\d{6}\.log$' % re.escape(cand))
+            try:
+                with os.scandir(logs_dir) as it:
+                    for entry in it:
+                        if not pat.match(entry.name):
+                            continue
+                        try:
+                            st = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if st.st_mtime_ns > best_mtime:
+                            best_mtime = st.st_mtime_ns
+                            best_target = cand
+            except OSError:
+                continue
+        if best_target:
+            return best_target
+
+    return 'mapping'
+
+
 def _resolve_ws_root(param_val: str) -> Optional[str]:
     """Resolve workspace root containing scripts/2_save_map.sh."""
     candidate = str(param_val or '').strip()
@@ -691,6 +746,12 @@ class WebMonitorNode(Node):
         self._rtk_status: Dict[str, Any] = {'mode': 'DISABLED'}
         self._loc_status: Dict[str, Any] = {}
         self._loc_status_mono: float = 0.0
+        self._topo_summary: Dict[str, Any] = {
+            'node_count': 0,
+            'edge_count': 0,
+            'recording': False,
+            'last_recorded_node': '',
+        }
         self._lowstate_throttle_mono: float = 0.0
         self._sportstate_throttle_mono: float = 0.0
         self._lowstate_raw: Optional[Dict[str, Any]] = None
@@ -743,6 +804,9 @@ class WebMonitorNode(Node):
         )
         self.loc_status_sub = self.create_subscription(
             String, '/localization/status', self._on_loc_status, latched_qos
+        )
+        self.topo_graph_sub = self.create_subscription(
+            String, '/topo/graph', self._on_topo_graph, latched_qos
         )
         self.robot_pose_sub = self.create_subscription(
             String, '/robot/pose', self._on_robot_pose, cmd_qos
@@ -937,6 +1001,24 @@ class WebMonitorNode(Node):
         except Exception:
             pass
 
+    def _on_topo_graph(self, msg: String) -> None:
+        try:
+            payload = json.loads(msg.data)
+            if not isinstance(payload, dict):
+                return
+            nodes = payload.get('nodes')
+            edges = payload.get('edges')
+            summary = {
+                'node_count': len(nodes) if isinstance(nodes, list) else 0,
+                'edge_count': len(edges) if isinstance(edges, list) else 0,
+                'recording': bool(payload.get('recording', False)),
+                'last_recorded_node': str(payload.get('last_recorded_node', '')),
+            }
+            with self._lock:
+                self._topo_summary = summary
+        except Exception:
+            pass
+
     def _on_robot_pose(self, msg: String) -> None:
         try:
             payload = json.loads(msg.data)
@@ -1057,13 +1139,24 @@ class WebMonitorNode(Node):
         assets_online = self.count_subscribers('/waypoints/cmd') > 0
         executor_online = self.count_subscribers('/nav/task_cmd') > 0
         slam_online = False
+        ground_seg_online = False
+        topo_manager_online = False
         try:
-            slam_online = any(
-                n.lstrip('/') in ('slam_toolbox', 'voxel_grid_mapper')
-                for n in self.get_node_names()
-            )
+            node_names = {n.lstrip('/') for n in self.get_node_names()}
+            slam_online = bool(node_names & {'slam_toolbox', 'voxel_grid_mapper'})
+            ground_seg_online = 'ground_segmentation_filter' in node_names
+            topo_manager_online = 'topo_route_manager' in node_names
         except Exception:
             slam_online = False
+            ground_seg_online = False
+            topo_manager_online = False
+        ws_root = self.ws_root or _resolve_ws_root('')
+        recommended_log_target = detect_active_log_target(
+            ws_root=ws_root,
+            slam_online=slam_online,
+            ground_seg_online=ground_seg_online,
+            nav_online=(assets_online or executor_online),
+        )
         map_saving = bool(self._map_save_lock.locked())
 
         with self._lock:
@@ -1131,10 +1224,17 @@ class WebMonitorNode(Node):
                 'task_status': dict(self._task_status),
                 'safety_status': self._safety_status,
                 'rtk_status': dict(self._rtk_status),
+                'topo_summary': dict(self._topo_summary),
                 'capabilities': {
                     'assets_manager_online': assets_online,
                     'task_executor_online': executor_online,
                     'slam_online': slam_online,
+                    'ground_seg_online': ground_seg_online,
+                    'topo_manager_online': topo_manager_online,
+                    'outdoor_rolling_active': bool(
+                        ground_seg_online or recommended_log_target == 'outdoor_nav'
+                    ),
+                    'recommended_log_target': recommended_log_target,
                     'map_saving': map_saving,
                 },
             }

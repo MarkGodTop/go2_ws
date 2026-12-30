@@ -4,6 +4,7 @@
 import math
 import os
 import sys
+import tempfile
 import unittest
 
 try:
@@ -21,10 +22,21 @@ if PKG_ROOT not in sys.path:
     sys.path.insert(0, PKG_ROOT)
 
 from go2_patrol_custom.cmd_vel_safety_filter import evaluate_geofence_cmd
-from go2_patrol_custom.geometry_utils import sample_keepout_zones_as_points
-from go2_patrol_custom.rtk_fix_gate import compute_rtk_loc_health
-from go2_patrol_custom.topo_graph import TopoGraph
+from go2_patrol_custom.geometry_utils import sample_keepout_zones_as_points, world_points_to_body
+from go2_patrol_custom.rtk_fix_gate import check_datum_distance_ok, compute_rtk_loc_health
+from go2_patrol_custom.topo_graph import TopoGraph, build_direct_segmented_legs
 from go2_patrol_custom.topo_route_manager import TeachRecorderHelper
+from go2_patrol_custom.um982_rtk_driver import (
+    Um982ParserState,
+    gga_quality_to_navsat_status,
+    true_north_deg_to_enu_yaw,
+    verify_nmea_checksum,
+)
+from go2_patrol_custom.web_monitor_server import (
+    detect_active_log_target,
+    read_latest_log_tail,
+    validate_log_target,
+)
 
 if np is not None:
     from go2_patrol_custom.ground_segmentation_filter import (
@@ -263,6 +275,194 @@ class TestRtkHealthAndConfigs(unittest.TestCase):
             self.assertFalse(g_params['track_unknown_space'])
             self.assertTrue(l_params['rolling_window'])
             self.assertEqual(l_params['width'], 8)
+
+
+class TestWebLogSourcesAndCleanup(unittest.TestCase):
+    def test_outdoor_nav_log_target_and_tail(self) -> None:
+        self.assertEqual(validate_log_target('outdoor_nav'), 'outdoor_nav')
+        self.assertEqual(validate_log_target('patrol'), 'patrol')
+        with self.assertRaises(ValueError):
+            validate_log_target('../secret')
+
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = os.path.join(tmp, 'logs')
+            os.makedirs(logs_dir, exist_ok=True)
+            log_file = os.path.join(logs_dir, 'outdoor_nav_20261229_195500.log')
+            with open(log_file, 'w', encoding='utf-8') as f:
+                f.write('[INFO] ground_segmentation_filter ready\n')
+                f.write('[WARN] Safety filter state: GEOFENCE_HARD_STOP (zone=pond)\n')
+
+            res = read_latest_log_tail(tmp, 'outdoor_nav', max_lines=50)
+            self.assertTrue(res['ok'])
+            self.assertTrue(res['exists'])
+            self.assertEqual(res['file'], 'outdoor_nav_20261229_195500.log')
+            self.assertEqual(len(res['lines']), 2)
+            self.assertIn('GEOFENCE_HARD_STOP', res['lines'][1])
+
+            # Mode file auto-detection
+            with open(os.path.join(logs_dir, 'patrol.mode'), 'w', encoding='utf-8') as f:
+                f.write('outdoor_nav\n')
+            self.assertEqual(detect_active_log_target(tmp, slam_online=True), 'mapping')
+            self.assertEqual(detect_active_log_target(tmp, ground_seg_online=True), 'outdoor_nav')
+            self.assertEqual(detect_active_log_target(tmp, nav_online=True), 'outdoor_nav')
+
+            os.remove(os.path.join(logs_dir, 'patrol.mode'))
+            self.assertEqual(detect_active_log_target(tmp, nav_online=True), 'patrol')
+            self.assertEqual(detect_active_log_target(tmp), 'outdoor_nav')
+
+    def test_unused_files_removed_and_frontend_updated(self) -> None:
+        ws_root = os.path.abspath(os.path.join(PKG_ROOT, '..', '..'))
+        self.assertFalse(os.path.exists(os.path.join(ws_root, 'scripts', '5_start_outdoor_nav.sh')))
+        self.assertFalse(
+            os.path.exists(os.path.join(PKG_ROOT, 'config', 'navigate_w_replanning_no_backup.xml'))
+        )
+        html_path = os.path.join(PKG_ROOT, 'web', 'index.html')
+        with open(html_path, 'r', encoding='utf-8') as f:
+            html = f.read()
+        self.assertIn('value="outdoor_nav"', html)
+        self.assertIn('data-module="ground_seg"', html)
+        self.assertIn('data-module="topo"', html)
+        self.assertIn('data-module="safety"', html)
+        self.assertIn('recommended_log_target', html)
+
+
+def _nmea(body: str) -> str:
+    cs = 0
+    for ch in body:
+        cs ^= ord(ch)
+    return '$%s*%02X' % (body, cs)
+
+
+class TestP0P1Um982AndSafetyFixes(unittest.TestCase):
+    def test_um982_gga_fixed_vs_float_and_gst_rmc(self) -> None:
+        parser = Um982ParserState(heading_offset_deg=0.0)
+        self.assertEqual(gga_quality_to_navsat_status(4), 2)  # RTK Fixed -> GBAS
+        self.assertEqual(gga_quality_to_navsat_status(5), 1)  # RTK Float -> SBAS (NOT GBAS!)
+        self.assertEqual(gga_quality_to_navsat_status(1), 0)  # SPS -> FIX
+        self.assertEqual(gga_quality_to_navsat_status(0), -1)
+
+        # Feed GST + RMC + GGA=4 (RTK Fixed)
+        gst_ok = _nmea('GPGST,060000.00,0.02,0.015,0.012,0.0,0.014,0.013,0.025')
+        rmc_ok = _nmea('GNRMC,060000.00,A,3037.8000,N,10340.2000,E,1.9438,90.0,301226,,,R')
+        gga_fixed = _nmea('GNGGA,060000.00,3037.8000,N,10340.2000,E,4,24,0.6,512.3,M,-30.0,M,0.8,0000')
+        self.assertTrue(verify_nmea_checksum(gga_fixed))
+        self.assertFalse(verify_nmea_checksum(gga_fixed[:-2] + '00'))
+
+        self.assertIsNone(parser.parse_line(gst_ok, now_mono=10.0))
+        self.assertIsNone(parser.parse_line(rmc_ok, now_mono=10.0))
+        fix4 = parser.parse_line(gga_fixed, now_mono=10.1)
+        assert fix4 is not None
+        self.assertEqual(fix4['gga_quality'], 4)
+        self.assertEqual(fix4['navsat_status'], 2)
+        self.assertAlmostEqual(fix4['latitude'], 30.63, places=4)
+        self.assertAlmostEqual(fix4['longitude'], 103.67, places=4)
+        self.assertLess(fix4['cov_x'], 0.001)
+        self.assertAlmostEqual(fix4['speed_mps'], 1.0, places=2)
+        self.assertAlmostEqual(fix4['cog_deg'], 90.0, places=1)
+
+        # Feed GGA=5 (RTK Float) even while GST is small -> status=1 and variance clamped >= 0.09
+        gga_float = _nmea('GNGGA,060001.00,3037.8000,N,10340.2000,E,5,18,0.9,512.3,M,-30.0,M,1.2,0000')
+        fix5 = parser.parse_line(gga_float, now_mono=10.5)
+        assert fix5 is not None
+        self.assertEqual(fix5['gga_quality'], 5)
+        self.assertEqual(fix5['navsat_status'], 1)
+        self.assertGreaterEqual(fix5['cov_x'], 0.09)
+
+    def test_um982_dual_antenna_heading_and_enu_conversion(self) -> None:
+        # True North 0 deg -> ENU +pi/2; True North 90 deg (East) -> ENU 0.0
+        self.assertAlmostEqual(true_north_deg_to_enu_yaw(0.0), math.pi / 2.0, places=5)
+        self.assertAlmostEqual(true_north_deg_to_enu_yaw(90.0), 0.0, places=5)
+        self.assertAlmostEqual(true_north_deg_to_enu_yaw(180.0), -math.pi / 2.0, places=5)
+
+        parser = Um982ParserState(heading_offset_deg=0.0)
+        ths_valid = _nmea('GPTHS,90.0,A')
+        res = parser.parse_line(ths_valid, now_mono=20.0)
+        assert res is not None
+        self.assertEqual(res['type'], 'heading')
+        self.assertAlmostEqual(res['heading_enu_rad'], 0.0, places=5)
+
+        # Invalid THS (mode V) must be rejected
+        ths_invalid = _nmea('GPTHS,90.0,V')
+        self.assertIsNone(parser.parse_line(ths_invalid, now_mono=21.0))
+
+        # UNIHEADINGA: NARROW_INT accepted, NARROW_FLOAT rejected
+        uni_ok = '#UNIHEADINGA,COM1,0,60.0,FINE,2300,100.0,0,0,18;SOL_COMPUTED,NARROW_INT,0.45,0.0,0.0,0.0,0.22,0.3,0*00'
+        res_u = parser.parse_line(uni_ok, now_mono=22.0)
+        assert res_u is not None
+        self.assertAlmostEqual(res_u['heading_enu_rad'], math.pi / 2.0, places=5)
+
+        uni_float = '#UNIHEADINGA,COM1,0,60.0,FINE,2300,100.0,0,0,18;SOL_COMPUTED,NARROW_FLOAT,0.45,0.0,0.0,0.0,1.5,0.3,0*00'
+        self.assertIsNone(parser.parse_line(uni_float, now_mono=23.0))
+
+    def test_datum_sanity_guard_and_ekf_yaml_fixes(self) -> None:
+        # Placeholder Shanghai datum vs Chengdu site must fail datum guard
+        ok_bad, dist_bad = check_datum_distance_ok(30.6300, 103.6700, 31.2304, 121.4737, 5000.0)
+        self.assertFalse(ok_bad)
+        self.assertGreater(dist_bad, 1_500_000.0)
+        self.assertEqual(compute_rtk_loc_health('DATUM_MISMATCH', 0.0), 'LOST')
+
+        # Nearby fix (~111m north) passes
+        ok_good, dist_good = check_datum_distance_ok(30.6310, 103.6700, 30.6300, 103.6700, 5000.0)
+        self.assertTrue(ok_good)
+        self.assertLess(dist_good, 200.0)
+
+        # Verify rtk_ekf_foxy.yaml does NOT fuse zero vx/vy/vyaw and uses /odom_with_cov + /rtk/heading_imu
+        ekf_path = os.path.join(PKG_ROOT, 'config', 'rtk_ekf_foxy.yaml')
+        with open(ekf_path, 'r', encoding='utf-8') as f:
+            raw_ekf = f.read()
+        self.assertIn('odom0: /odom_with_cov', raw_ekf)
+        self.assertIn('imu0: /rtk/heading_imu', raw_ekf)
+        # Verify outdoor rolling Nav2 YAML includes scan_clearing (inf_is_valid) & obstacle_range >= 28
+        nav_path = os.path.join(PKG_ROOT, 'config', 'nav2_foxy_outdoor_rolling_params.yaml')
+        with open(nav_path, 'r', encoding='utf-8') as f:
+            raw_nav = f.read()
+        self.assertIn('scan_clearing:', raw_nav)
+        self.assertIn('inf_is_valid: True', raw_nav)
+        self.assertIn('obstacle_range: 28.0', raw_nav)
+
+    def test_geofence_coast_slowdown_and_direct_auto_segmenting(self) -> None:
+        pond = [
+            {'id': 'pond', 'name': '罨画池', 'points': [[0.0, 0.0], [40.0, 0.0], [40.0, 30.0], [0.0, 30.0]]}
+        ]
+        # At 1.8m from pond: clear under GOOD loc, slowed down under COASTING loc
+        vx_g, _, _, tag_g = evaluate_geofence_cmd(
+            robot_pose=(20.0, -1.8, math.pi / 2.0),
+            vx=0.70, vy=0.0, wz=0.0, keepout_zones=pond, loc_health='GOOD', coast_margin_m=2.5,
+        )
+        self.assertAlmostEqual(vx_g, 0.70, places=3)
+        self.assertIsNone(tag_g)
+
+        vx_c, _, _, tag_c = evaluate_geofence_cmd(
+            robot_pose=(20.0, -1.8, math.pi / 2.0),
+            vx=0.70, vy=0.0, wz=0.0, keepout_zones=pond, loc_health='COASTING', coast_margin_m=2.5,
+        )
+        self.assertAlmostEqual(vx_c, 0.25, places=3)
+        self.assertIn('GEOFENCE_COAST_SLOWDOWN', str(tag_c))
+
+        # Direct long goal in open space -> auto-segmented into <= 14m legs
+        legs, reason = build_direct_segmented_legs(
+            start_xy=(0.0, -10.0), target_xy=(45.0, -10.0), target_yaw=0.0,
+            label='far_pt', max_leg_length_m=14.0, keepout_zones=pond, keepout_margin_m=0.50,
+        )
+        self.assertEqual(reason, 'OK')
+        assert legs is not None
+        self.assertEqual(len(legs), 4)
+        self.assertTrue(all(leg['dist_m'] <= 14.0 for leg in legs))
+
+        # Direct long goal cutting across pond -> rejected
+        legs_bad, reason_bad = build_direct_segmented_legs(
+            start_xy=(20.0, -5.0), target_xy=(20.0, 35.0), target_yaw=0.0,
+            label='across_pond', max_leg_length_m=14.0, keepout_zones=pond, keepout_margin_m=0.50,
+        )
+        self.assertIsNone(legs_bad)
+        self.assertEqual(reason_bad, 'PATH_CROSSES_KEEPOUT')
+
+    @unittest.skipIf(np is None, 'numpy not installed in host Python (runs on Go2 EDU)')
+    def test_world_points_to_body_transform(self) -> None:
+        pts_map = np.array([[105.0, 200.0, 0.4]], dtype=np.float32)
+        # Robot at (100, 200) facing +Y (yaw = +pi/2) -> point 5m East is at (0, -5) in base_link
+        pts_body = world_points_to_body(pts_map, 100.0, 200.0, math.pi / 2.0)
+        np.testing.assert_allclose(pts_body[0], [0.0, -5.0, 0.4], atol=1e-4)
 
 
 if __name__ == '__main__':

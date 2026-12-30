@@ -1,6 +1,16 @@
-# Reserved single-antenna RTK + odometry EKF fusion config for ROS 2 Foxy (robot_localization).
-# IMPORTANT: Before outdoor deployment, replace `datum: [lat, lon, yaw]` below with the exact
-# site WGS84 latitude, longitude (degrees), and heading (radians) matching the static /map origin.
+# T-RTK UM982 + Go2 Odometry EKF fusion config for ROS 2 Foxy (robot_localization).
+#
+# Supports BOTH current single-antenna mode AND future dual-antenna upgrade:
+# - Current single-antenna: `/rtk/heading_imu` stays silent; EKF smoothly fuses
+#   differential pose (x, y, yaw) from Go2 `/odom` + absolute (x, y) from `/odometry/gps`.
+#   NOTE: In single-antenna mode, align robot nose with `datum` yaw at startup
+#   (or set `rtk_wait_for_datum:=false` on open airfield tests for auto-datum).
+# - Future dual-antenna (`use_dual_antenna_heading:=true`): `um982_rtk_driver` publishes
+#   exact ENU yaw on `/rtk/heading_imu` (0.1 deg/m RMS from GPTHS/UNIHEADINGA), which
+#   `ekf_filter_node_map` (`imu0`) automatically fuses with zero config edits!
+#
+# IMPORTANT: Pass `rtk_datum_lat:=<lat> rtk_datum_lon:=<lon> rtk_datum_yaw:=<rad>`
+# on launch (or replace `datum` below) to match the actual site origin.
 
 navsat_transform_node:
   ros__parameters:
@@ -14,7 +24,7 @@ navsat_transform_node:
     publish_filtered_gps: false
     use_odometry_yaw: true
     wait_for_datum: true
-    # Replace with actual site [latitude_deg, longitude_deg, yaw_rad] aligned to static map origin
+    # Site origin [latitude_deg, longitude_deg, yaw_rad]; override via launch args rtk_datum_*
     datum: [31.2304, 121.4737, 0.0]
 
 ekf_filter_node_map:
@@ -34,19 +44,20 @@ ekf_filter_node_map:
     base_link_frame: base_link
     world_frame: map
 
-    # Differential odometry & yaw from Go2 /odom (smooth local motion + heading without overriding global XY)
-    odom0: /odom
+    # Go2 /odom (from go2_base.cpp): twist is ALWAYS zero and pose.covariance is all-zero.
+    # Consume rtk_fix_gate's covariance-sanitized `/odom_with_cov` and fuse planar pose only.
+    odom0: /odom_with_cov
     odom0_config: [true,  true,  false,
                    false, false, true,
-                   true,  true,  false,
-                   false, false, true,
+                   false, false, false,
+                   false, false, false,
                    false, false, false]
     odom0_differential: true
     odom0_relative: false
     odom0_queue_size: 10
 
-    # Global (x, y) absolute position from RTK fixed solution via navsat_transform_node.
-    # Single-antenna RTK: never fuse absolute yaw; when RTK drops out, smoothly degrades to /odom.
+    # Global (x, y) absolute position from RTK Fixed (GGA=4) via navsat_transform_node.
+    # When RTK drops out (float/no-fix), gate stops publishing and EKF smoothly coasts on /odom.
     odom1: /odometry/gps
     odom1_config: [true,  true,  false,
                    false, false, false,
@@ -56,3 +67,16 @@ ekf_filter_node_map:
     odom1_differential: false
     odom1_relative: false
     odom1_queue_size: 10
+
+    # Future dual-antenna absolute ENU yaw from UM982 GPTHS/UNIHEADINGA.
+    # Silent in single-antenna mode (no messages -> EKF ignores it cleanly).
+    imu0: /rtk/heading_imu
+    imu0_config: [false, false, false,
+                  false, false, true,
+                  false, false, false,
+                  false, false, false,
+                  false, false, false]
+    imu0_differential: false
+    imu0_relative: false
+    imu0_queue_size: 10
+    imu0_remove_gravitational_acceleration: false

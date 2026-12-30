@@ -34,6 +34,7 @@ from go2_patrol_custom.geometry_utils import (
     rasterize_zones_onto_grid,
     sample_keepout_zones_as_points,
     validate_polygon,
+    world_points_to_body,
 )
 from go2_patrol_custom.ground_segmentation_filter import pack_xyz_to_pointcloud2
 
@@ -99,7 +100,7 @@ class MapAssetsManager(Node):
         self.declare_parameter('localization_mode', 'amcl')
         self.declare_parameter('pose_publish_rate_hz', 5.0)
         self.declare_parameter('publish_keepout_cloud', True)
-        self.declare_parameter('keepout_cloud_radius_m', 24.0)
+        self.declare_parameter('keepout_cloud_radius_m', 27.0)
         self.declare_parameter('keepout_cloud_rate_hz', 2.0)
 
         raw_data_dir = str(self.get_parameter('data_dir').value).strip()
@@ -137,7 +138,7 @@ class MapAssetsManager(Node):
         self.raw_map_array: Optional[np.ndarray] = None
         self.rtk_status: str = 'NO_FIX' if self.localization_mode == 'rtk_ekf' else 'DISABLED'
         self._tf_warned: bool = False
-        self.latest_robot_xy: Optional[tuple] = None
+        self.latest_robot_pose: Optional[tuple] = None
 
         latched_qos = QoSProfile(
             reliability=ReliabilityPolicy.RELIABLE,
@@ -701,16 +702,21 @@ class MapAssetsManager(Node):
             pass
 
     def _publish_keepout_cloud_once(self) -> None:
-        pts = sample_keepout_zones_as_points(
+        if self.latest_robot_pose is None:
+            # Wait for valid map->base_link pose so points can be transformed into base_link
+            return
+        rx, ry, ryaw = self.latest_robot_pose
+        pts_map = sample_keepout_zones_as_points(
             zones=self.keepout_zones,
-            center_xy=self.latest_robot_xy,
+            center_xy=(rx, ry),
             radius_m=self.keepout_cloud_radius_m,
             edge_spacing_m=0.15,
             interior_spacing_m=0.80,
             z_height=0.40,
         )
+        pts_body = world_points_to_body(pts_map, rx, ry, ryaw)
         now_msg = self.get_clock().now().to_msg()
-        cloud_msg = pack_xyz_to_pointcloud2(pts, self.frame_id, now_msg)
+        cloud_msg = pack_xyz_to_pointcloud2(pts_body, self.base_frame, now_msg)
         self.keepout_cloud_pub.publish(cloud_msg)
 
     def _on_keepout_cloud_timer(self) -> None:
@@ -727,7 +733,7 @@ class MapAssetsManager(Node):
             t = tf_msg.transform.translation
             r = tf_msg.transform.rotation
             yaw = quaternion_to_yaw(r.x, r.y, r.z, r.w)
-            self.latest_robot_xy = (float(t.x), float(t.y))
+            self.latest_robot_pose = (float(t.x), float(t.y), float(yaw))
             payload = {
                 'frame_id': self.frame_id,
                 'pose_valid': True,

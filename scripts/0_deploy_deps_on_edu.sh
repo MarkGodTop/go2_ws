@@ -34,6 +34,7 @@ if [ "${SKIP_APT}" = false ]; then
     ros-foxy-robot-localization \
     python3-yaml \
     python3-numpy \
+    python3-serial \
     python3-colcon-common-extensions
 else
   echo "[2/6] Skipping apt install (--skip-apt)."

@@ -416,3 +416,57 @@ class TopoGraph:
         nodes = data.get('nodes', []) if isinstance(data, dict) else []
         edges = data.get('edges', []) if isinstance(data, dict) else []
         return cls(nodes=nodes, edges=edges)
+
+
+def build_direct_segmented_legs(
+    start_xy: Tuple[float, float],
+    target_xy: Tuple[float, float],
+    target_yaw: float,
+    label: str,
+    max_leg_length_m: float = 14.0,
+    keepout_zones: Sequence[Dict[str, Any]] = (),
+    keepout_margin_m: float = 0.50,
+    min_leg_timeout_sec: float = 30.0,
+    nominal_speed_mps: float = 0.30,
+) -> Tuple[Optional[List[Dict[str, Any]]], str]:
+    """Densify a long straight-line goal into <= max_leg_length_m rolling-window legs.
+
+    Rejects the direct line if any sampled point crosses a keepout polygon (+ margin).
+    """
+    sx, sy = float(start_xy[0]), float(start_xy[1])
+    tx, ty = float(target_xy[0]), float(target_xy[1])
+    if keepout_zones and segment_violates_keepout(
+        sx, sy, tx, ty, keepout_zones, margin_m=keepout_margin_m
+    ):
+        return (None, 'PATH_CROSSES_KEEPOUT')
+
+    total_dist = math.hypot(tx - sx, ty - sy)
+    max_seg = max(2.0, float(max_leg_length_m))
+    eff_speed = max(0.10, float(nominal_speed_mps))
+    n_sub = max(1, int(math.ceil(total_dist / max_seg)))
+    heading = math.atan2(ty - sy, tx - sx) if total_dist > 1e-3 else float(target_yaw)
+
+    legs: List[Dict[str, Any]] = []
+    for sub_i in range(1, n_sub + 1):
+        t = sub_i / float(n_sub)
+        lx = sx + t * (tx - sx)
+        ly = sy + t * (ty - sy)
+        is_final = sub_i == n_sub
+        lyaw = float(target_yaw) if is_final else heading
+        sub_dist = total_dist / float(n_sub)
+        timeout = max(float(min_leg_timeout_sec), sub_dist / eff_speed + 25.0)
+        leg_label = label if is_final else ('%s#%d/%d' % (label, sub_i, n_sub))
+        legs.append(
+            {
+                'label': leg_label,
+                'node_id': label,
+                'x': round(lx, 4),
+                'y': round(ly, 4),
+                'yaw': round(lyaw, 4),
+                'is_transit': not is_final,
+                'dist_m': round(sub_dist, 2),
+                'timeout_sec': round(timeout, 1),
+                'terrain': 'direct',
+            }
+        )
+    return (legs, 'OK')

@@ -52,6 +52,8 @@ def evaluate_geofence_cmd(
     warn_margin_m: float = 0.90,
     lookahead_sec: float = 0.50,
     slowdown_max_speed: float = 0.25,
+    loc_health: str = 'GOOD',
+    coast_margin_m: float = 2.50,
 ) -> Tuple[float, float, float, Optional[str]]:
     """Evaluate & clamp (vx, vy, wz) against polygon keepout geofences.
 
@@ -68,7 +70,9 @@ def evaluate_geofence_cmd(
     stop_m = max(0.0, float(stop_margin_m))
     warn_m = max(stop_m, float(warn_margin_m))
     dt = max(0.05, float(lookahead_sec))
-    check_radius = warn_m + max(0.5, math.hypot(vx, vy) * dt + 0.5)
+    is_degraded_loc = str(loc_health or '').upper() in ('COASTING', 'WEAK')
+    eff_warn_m = max(warn_m, float(coast_margin_m)) if is_degraded_loc else warn_m
+    check_radius = eff_warn_m + max(0.5, math.hypot(vx, vy) * dt + 0.5)
 
     hit_now = point_near_any_zone(rx, ry, keepout_zones, margin_m=check_radius)
     if hit_now is None:
@@ -124,16 +128,17 @@ def evaluate_geofence_cmd(
             'GEOFENCE_HARD_STOP (zone=%s, dist=%.2fm)' % (zone_next, min(dist_now, dist_next)),
         )
 
-    # Case 3: Within warning margin and approaching -> slow down smoothly
-    if (dist_now <= warn_m or dist_next <= warn_m) and moving_trans and not moving_away:
+    # Case 3: Within warning margin (or wider coast margin when RTK/loc is degraded) -> slow down
+    if (dist_now <= eff_warn_m or dist_next <= eff_warn_m) and moving_trans and not moving_away:
         speed = math.hypot(vx, vy)
         if speed > slowdown_max_speed:
             scale = slowdown_max_speed / speed
+            tag_prefix = 'GEOFENCE_COAST_SLOWDOWN' if (is_degraded_loc and dist_now > warn_m) else 'GEOFENCE_SLOWDOWN'
             return (
                 vx * scale,
                 vy * scale,
                 wz,
-                'GEOFENCE_SLOWDOWN (zone=%s, dist=%.2fm)' % (zone_now, dist_now),
+                '%s (zone=%s, dist=%.2fm)' % (tag_prefix, zone_now, dist_now),
             )
 
     return (vx, vy, wz, None)
@@ -170,8 +175,10 @@ if _ROS_AVAILABLE:
             self.declare_parameter('enable_geofence_guard', True)
             self.declare_parameter('geofence_stop_margin_m', 0.45)
             self.declare_parameter('geofence_warn_margin_m', 0.90)
+            self.declare_parameter('geofence_coast_margin_m', 2.50)
             self.declare_parameter('geofence_lookahead_sec', 0.50)
             self.declare_parameter('geofence_pose_timeout_sec', 1.5)
+            self.declare_parameter('geofence_fail_closed', False)
             self.declare_parameter('stop_on_localization_lost', False)
 
             cmd_in = self.get_parameter('cmd_vel_in').get_parameter_value().string_value
@@ -391,10 +398,20 @@ if _ROS_AVAILABLE:
                             lookahead_sec=float(
                                 self.get_parameter('geofence_lookahead_sec').value
                             ),
+                            loc_health=self.loc_health,
+                            coast_margin_m=float(
+                                self.get_parameter('geofence_coast_margin_m').value
+                            ),
                         )
                         if gf_status is not None:
                             bypass_smooth = True
                             status_text = gf_status
+                    elif bool(self.get_parameter('geofence_fail_closed').value):
+                        # Fail-closed when keepout zones exist (e.g. ponds) and pose is stale/invalid
+                        vx = 0.0
+                        vy = 0.0
+                        bypass_smooth = True
+                        status_text = 'GEOFENCE_POSE_STALE_STOP'
 
                 # 5. Fresh scan guard & front LiDAR safety stops (instant braking)
                 scan_stale = (self.last_scan_time is None) or (

@@ -1,13 +1,25 @@
 #!/usr/bin/env bash
-# Headless background launch for localization (AMCL or reserved RTK+EKF) + Nav2
-# + safety filter + unified map assets manager + single-waypoint task executor.
+# Unified headless launcher for Go2 EDU Navigation Stack (Indoor Static Map & Outdoor Rolling Window).
+#
 # Usage:
+#   # Indoor static map mode (default, backwards-compatible):
 #   ./scripts/3_start_patrol.sh [map_yaml_path] [extra ros2 launch args...]
-#   ./scripts/3_start_patrol.sh stop
-# Examples:
-#   ./scripts/3_start_patrol.sh maps/patrol_map.yaml
 #   ./scripts/3_start_patrol.sh maps/patrol_map.yaml set_initial_pose:=true initial_pose_x:=0.0 initial_pose_y:=0.0 initial_pose_yaw:=0.0
-#   ./scripts/3_start_patrol.sh maps/patrol_map.yaml localization_mode:=rtk_ekf
+#
+#   # Outdoor / large-park rolling-window mode (map-free, 3D ground seg + topo router + geofence):
+#   #   Single-antenna UM982 + 4G/CORS (fixed site datum):
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700 rtk_datum_yaw:=0.0
+#   #   Ad-hoc airfield test (auto-datum at first RTK_FIXED):
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf rtk_wait_for_datum:=false
+#   #   Future dual-antenna UM982 upgrade (adds GPTHS heading):
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf use_dual_antenna_heading:=true rtk_heading_offset_deg:=0.0 rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700
+#   #   Indoor small-area test with L2 + voxel_localizer:
+#   ./scripts/3_start_patrol.sh outdoor voxel map:=/home/unitree/go2_ws/maps/patrol_map.yaml
+#   #   Stage 2 Mid-360 + FAST-LIO2 + RTK:
+#   ./scripts/3_start_patrol.sh outdoor lio_rtk input_cloud_topic:=/livox/lidar aux_cloud_topic:=/utlidar/cloud_deskewed ground_max_clouds:=1 livox_extrinsic_xyz:="0.20 0.0 0.15"
+#
+#   # Stop running navigation stack:
+#   ./scripts/3_start_patrol.sh stop
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,6 +27,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${1:-}" = "stop" ]; then
   WS_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
   PID_FILE="${WS_ROOT}/logs/patrol.pid"
+  MODE_FILE="${WS_ROOT}/logs/patrol.mode"
   if [ -f "${PID_FILE}" ]; then
     PID="$(cat "${PID_FILE}" 2>/dev/null || true)"
     if [ -n "${PID}" ] && kill -0 "${PID}" 2>/dev/null; then
@@ -39,7 +52,9 @@ if [ "${1:-}" = "stop" ]; then
         kill -KILL "${PID}" 2>/dev/null || true
       fi
     fi
-    rm -f "${PID_FILE}"
+    rm -f "${PID_FILE}" "${MODE_FILE}"
+  else
+    rm -f "${MODE_FILE}"
   fi
 
   PATROL_STRAY_PATTERNS=(
@@ -48,6 +63,7 @@ if [ "${1:-}" = "stop" ]; then
     "topo_route_manager"
     "map_assets_manager"
     "nav_task_executor"
+    "um982_rtk_driver"
     "rtk_fix_gate"
     "navsat_transform_node"
     "ekf_node"
@@ -81,6 +97,50 @@ fi
 # shellcheck disable=SC1091
 source "${SCRIPT_DIR}/env_foxy_cyclonedds.sh"
 
+LOG_DIR="${GO2_WS_ROOT}/logs"
+DATA_DIR="${GO2_WS_ROOT}/data"
+PID_FILE="${LOG_DIR}/patrol.pid"
+MODE_FILE="${LOG_DIR}/patrol.mode"
+mkdir -p "${LOG_DIR}" "${DATA_DIR}"
+
+if [ -f "${PID_FILE}" ] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
+  echo "[ERROR] Navigation pipeline already running (PID $(cat "${PID_FILE}")). Run ./scripts/3_start_patrol.sh stop or ./scripts/stop_all.sh first." >&2
+  exit 1
+fi
+
+TS="$(date +%Y%m%d_%H%M%S)"
+
+if [ "${1:-}" = "outdoor" ]; then
+  shift
+  LOC_MODE="rtk_ekf"
+  if [ "$#" -gt 0 ] && [[ "$1" != *":="* ]]; then
+    LOC_MODE="$1"
+    shift
+  fi
+
+  LOG_FILE="${LOG_DIR}/outdoor_nav_${TS}.log"
+  nohup ros2 launch go2_patrol_custom patrol_nav.launch.py \
+    "nav_profile:=outdoor_rolling" \
+    "localization_mode:=${LOC_MODE}" \
+    "data_dir:=${DATA_DIR}" \
+    "$@" >"${LOG_FILE}" 2>&1 &
+  PID=$!
+  echo "${PID}" >"${PID_FILE}"
+  echo "outdoor_nav" >"${MODE_FILE}"
+
+  echo "[OK] Outdoor Rolling-Window Nav2 + GroundSeg + TopoRouter + Geofence started (PID: ${PID})"
+  echo "     Profile:  outdoor_rolling (loc=${LOC_MODE})"
+  echo "     Data dir: ${DATA_DIR}"
+  echo "     Log:      ${LOG_FILE}"
+  echo "     Tail log: tail -f ${LOG_FILE}"
+  echo "     Start road teach-record: ros2 topic pub --once /topo/cmd std_msgs/msg/String '{\"data\": \"{\\\"req_id\\\":\\\"t1\\\",\\\"op\\\":\\\"record_start\\\",\\\"prefix\\\":\\\"R\\\",\\\"spacing_m\\\":10.0}\"}'"
+  echo "     Stop road teach-record:  ros2 topic pub --once /topo/cmd std_msgs/msg/String '{\"data\": \"{\\\"req_id\\\":\\\"t2\\\",\\\"op\\\":\\\"record_stop\\\"}\"}'"
+  echo "     Route to topo node:      ros2 topic pub --once /nav/task_cmd std_msgs/msg/String '{\"data\": \"{\\\"cmd\\\":\\\"goto_node\\\",\\\"task_id\\\":\\\"r01\\\",\\\"node_id\\\":\\\"R005\\\"}\"}'"
+  echo "     Monitor safety/geofence: ros2 topic echo /safety_filter/status"
+  echo "     Stop patrol:             ./scripts/3_start_patrol.sh stop"
+  exit 0
+fi
+
 MAP_ARG="${1:-${GO2_WS_ROOT}/maps/patrol_map.yaml}"
 if [ "$#" -gt 0 ]; then
   shift
@@ -95,39 +155,29 @@ fi
 
 if [ ! -f "${MAP_PATH}" ]; then
   echo "[ERROR] Map YAML not found: ${MAP_PATH}" >&2
-  echo "        Run ./scripts/1_start_mapping.sh and ./scripts/2_save_map.sh first." >&2
+  echo "        Run ./scripts/1_start_mapping.sh and ./scripts/2_save_map.sh first," >&2
+  echo "        or launch map-free outdoor mode: ./scripts/3_start_patrol.sh outdoor rtk_ekf" >&2
   exit 1
 fi
 
-LOG_DIR="${GO2_WS_ROOT}/logs"
-DATA_DIR="${GO2_WS_ROOT}/data"
-PID_FILE="${LOG_DIR}/patrol.pid"
-mkdir -p "${LOG_DIR}" "${DATA_DIR}"
-
-if [ -f "${PID_FILE}" ] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
-  echo "[ERROR] Navigation pipeline already running (PID $(cat "${PID_FILE}")). Run ./scripts/3_start_patrol.sh stop or ./scripts/stop_all.sh first." >&2
-  exit 1
-fi
-
-TS="$(date +%Y%m%d_%H%M%S)"
 LOG_FILE="${LOG_DIR}/patrol_${TS}.log"
 
 nohup ros2 launch go2_patrol_custom patrol_nav.launch.py \
+  "nav_profile:=indoor_static" \
   "map:=${MAP_PATH}" \
   "data_dir:=${DATA_DIR}" \
   "$@" >"${LOG_FILE}" 2>&1 &
 PID=$!
 echo "${PID}" >"${PID_FILE}"
+echo "patrol" >"${MODE_FILE}"
 
-echo "[OK] Localization + Nav2 + MapAssets + Single-Point Executor started (PID: ${PID})"
+echo "[OK] Indoor Localization + Nav2 + MapAssets + Task Executor started (PID: ${PID})"
+echo "     Profile:  indoor_static"
 echo "     Map:      ${MAP_PATH}"
 echo "     Data dir: ${DATA_DIR}"
 echo "     Log:      ${LOG_FILE}"
 echo "     Tail log: tail -f ${LOG_FILE}"
 echo "     Monitor task status: ros2 topic echo /nav/task_status"
 echo "     Monitor robot pose:  ros2 topic echo /robot/pose"
-echo "     Save waypoint (P1):  ros2 topic pub --once /waypoints/cmd std_msgs/msg/String '{\"data\": \"{\\\"req_id\\\":\\\"r1\\\",\\\"op\\\":\\\"upsert\\\",\\\"waypoint\\\":{\\\"name\\\":\\\"P1\\\",\\\"x\\\":1.2,\\\"y\\\":0.5,\\\"yaw\\\":0.0}}\"}'"
-echo "     Add keepout zone:    ros2 topic pub --once /keepout/cmd std_msgs/msg/String '{\"data\": \"{\\\"req_id\\\":\\\"k1\\\",\\\"op\\\":\\\"upsert\\\",\\\"zone\\\":{\\\"id\\\":\\\"z1\\\",\\\"name\\\":\\\"zone1\\\",\\\"points\\\":[[0.5,0.5],[1.5,0.5],[1.5,1.5],[0.5,1.5]]}}\"}'"
-echo "     Send single goto:    ros2 topic pub --once /nav/task_cmd std_msgs/msg/String '{\"data\": \"{\\\"cmd\\\":\\\"goto\\\",\\\"task_id\\\":\\\"t01\\\",\\\"waypoint_name\\\":\\\"P1\\\",\\\"timeout_sec\\\":60.0}\"}'"
 echo "     Stop patrol:         ./scripts/3_start_patrol.sh stop"
 echo "     Stop all:            ./scripts/stop_all.sh"

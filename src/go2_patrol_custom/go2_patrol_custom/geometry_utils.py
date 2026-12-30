@@ -393,3 +393,31 @@ def sample_keepout_zones_as_points(
     out[:, 1] = np.asarray(ys, dtype=np.float32)
     out[:, 2] = float(z_height)
     return out
+
+
+def world_points_to_body(
+    pts_world: Any,
+    robot_x: float,
+    robot_y: float,
+    robot_yaw: float,
+) -> Any:
+    """Transform (N, 3) map-frame points into planar robot `base_link` frame.
+
+    Publishing `/keepout/cloud` in `base_link` ensures Nav2's `obstacle_range`
+    is measured from the robot (not the map origin), so keepout zones work at
+    any distance (e.g. 281m+ parks) from the map origin.
+    """
+    if np is None:
+        raise RuntimeError('numpy is required for world_points_to_body.')
+    arr = np.asarray(pts_world, dtype=np.float32).reshape((-1, 3))
+    if arr.shape[0] == 0:
+        return arr
+    dx = arr[:, 0] - float(robot_x)
+    dy = arr[:, 1] - float(robot_y)
+    cos_y = math.cos(float(robot_yaw))
+    sin_y = math.sin(float(robot_yaw))
+    out = np.empty_like(arr)
+    out[:, 0] = cos_y * dx + sin_y * dy
+    out[:, 1] = -sin_y * dx + cos_y * dy
+    out[:, 2] = arr[:, 2]
+    return out
