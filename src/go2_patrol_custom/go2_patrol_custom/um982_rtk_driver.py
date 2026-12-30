@@ -25,8 +25,10 @@ from __future__ import annotations
 
 import json
 import math
+import queue
 import threading
 import time
+import traceback
 from typing import Any, Dict, Optional, Tuple
 
 try:
@@ -426,8 +428,9 @@ if _ROS_AVAILABLE:
 
             self.parser = Um982ParserState(heading_offset_deg=self.heading_offset_deg)
 
-            sensor_qos = QoSProfile(
-                reliability=ReliabilityPolicy.BEST_EFFORT,
+            reliable_qos = QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.VOLATILE,
                 history=HistoryPolicy.KEEP_LAST,
                 depth=10,
             )
@@ -438,15 +441,21 @@ if _ROS_AVAILABLE:
                 depth=1,
             )
 
-            self.fix_pub = self.create_publisher(NavSatFix, self.fix_topic, sensor_qos)
+            # Use RELIABLE for /rtk/fix so both BEST_EFFORT (rtk_fix_gate) and
+            # RELIABLE (default ros2 topic echo / navsat_transform_node) subscribers match.
+            self.fix_pub = self.create_publisher(NavSatFix, self.fix_topic, reliable_qos)
             self.quality_pub = self.create_publisher(String, self.quality_topic, latched_qos)
-            self.heading_imu_pub = self.create_publisher(Imu, self.heading_imu_topic, sensor_qos)
+            self.heading_imu_pub = self.create_publisher(Imu, self.heading_imu_topic, reliable_qos)
 
+            self._event_queue: queue.Queue = queue.Queue(maxsize=64)
+            self._first_fix_logged: bool = False
+            self._pub_err_logged: bool = False
             self._stop_event = threading.Event()
             self._reader_thread = threading.Thread(
                 target=self._serial_loop, name='um982_serial_reader', daemon=True
             )
             self._reader_thread.start()
+            self._pub_timer = self.create_timer(0.02, self._drain_event_queue)
 
             self.get_logger().info(
                 'um982_rtk_driver ready: port=%s baud=%d dual_heading=%s offset=%.1fdeg -> %s'
@@ -548,6 +557,49 @@ if _ROS_AVAILABLE:
             imu.linear_acceleration_covariance[0] = -1.0
             self.heading_imu_pub.publish(imu)
 
+        def _enqueue_event(self, event: Dict[str, Any]) -> None:
+            try:
+                self._event_queue.put_nowait(event)
+            except queue.Full:
+                try:
+                    self._event_queue.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self._event_queue.put_nowait(event)
+                except queue.Full:
+                    pass
+
+        def _drain_event_queue(self) -> None:
+            """Publish queued serial events on the main rclpy spin thread (Foxy thread-safe)."""
+            while True:
+                try:
+                    parsed = self._event_queue.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    if parsed['type'] == 'fix':
+                        self._publish_fix(parsed)
+                        if not self._first_fix_logged:
+                            self._first_fix_logged = True
+                            self.get_logger().info(
+                                'UM982 first fix published: gga=%d sats=%d lat=%.6f lon=%.6f'
+                                % (
+                                    parsed['gga_quality'],
+                                    parsed['num_sats'],
+                                    parsed['latitude'],
+                                    parsed['longitude'],
+                                )
+                            )
+                    elif parsed['type'] == 'heading':
+                        self._publish_heading_imu(parsed)
+                except Exception as exc:
+                    if not self._pub_err_logged:
+                        self._pub_err_logged = True
+                        self.get_logger().error(
+                            'UM982 publish error: %s\n%s' % (exc, traceback.format_exc())
+                        )
+
         def _serial_loop(self) -> None:
             if serial is None:
                 self.get_logger().error(
@@ -563,6 +615,9 @@ if _ROS_AVAILABLE:
                         port=self.port,
                         baudrate=self.baudrate,
                         timeout=1.0,
+                        rtscts=False,
+                        dsrdtr=False,
+                        xonxoff=False,
                     )
                     if warned:
                         self.get_logger().info('UM982 serial port reconnected: %s' % self.port)
@@ -570,18 +625,37 @@ if _ROS_AVAILABLE:
                     if self.auto_configure:
                         self._send_um982_init_commands(ser)
 
+                    last_rx_mono = time.monotonic()
+                    last_fix_mono = time.monotonic()
+                    last_diag_mono = time.monotonic()
+                    rx_lines = 0
+
                     while not self._stop_event.is_set():
                         raw = ser.readline()
+                        now_m = time.monotonic()
                         if not raw:
+                            if (now_m - last_rx_mono) >= 5.0 and (now_m - last_diag_mono) >= 5.0:
+                                last_diag_mono = now_m
+                                self.get_logger().warn(
+                                    'UM982 serial open (%s @ %d) but 0 bytes received in %.1fs.'
+                                    % (self.port, self.baudrate, now_m - last_rx_mono)
+                                )
                             continue
+                        last_rx_mono = now_m
+                        rx_lines += 1
                         line = raw.decode('ascii', errors='ignore')
                         parsed = self.parser.parse_line(line)
                         if parsed is None:
+                            if (now_m - last_fix_mono) >= 5.0 and (now_m - last_diag_mono) >= 5.0:
+                                last_diag_mono = now_m
+                                self.get_logger().warn(
+                                    'UM982 receiving data (%d lines) but 0 valid GGA fixes parsed; sample=%r'
+                                    % (rx_lines, line.strip()[:80])
+                                )
                             continue
                         if parsed['type'] == 'fix':
-                            self._publish_fix(parsed)
-                        elif parsed['type'] == 'heading':
-                            self._publish_heading_imu(parsed)
+                            last_fix_mono = now_m
+                        self._enqueue_event(parsed)
                 except Exception as exc:
                     if not warned:
                         self.get_logger().warn(
