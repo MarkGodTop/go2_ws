@@ -42,6 +42,14 @@ def normalize_angle(angle: float) -> float:
     return math.atan2(math.sin(angle), math.cos(angle))
 
 
+def _quantize_dist(dist_m: float, step_m: float = 0.2) -> float:
+    """Quantize distance in meters (default 0.2m buckets) to reduce status/log chatter."""
+    if not math.isfinite(dist_m) or dist_m <= 0.0:
+        return 0.0
+    step = max(0.05, float(step_m))
+    return round(round(float(dist_m) / step) * step, 1)
+
+
 def evaluate_geofence_cmd(
     robot_pose: Tuple[float, float, float],
     vx: float,
@@ -111,21 +119,27 @@ def evaluate_geofence_cmd(
     if dist_now <= stop_m or dist_next <= stop_m:
         if not moving_trans:
             # Allow in-place rotation outside the zone so robot can face away
-            return (0.0, 0.0, wz, 'GEOFENCE_BOUNDARY_TURN (zone=%s, dist=%.2fm)' % (zone_now, dist_now))
+            return (
+                0.0,
+                0.0,
+                wz,
+                'GEOFENCE_BOUNDARY_TURN (zone=%s, dist=%.1fm)' % (zone_now, _quantize_dist(dist_now)),
+            )
         if moving_away:
             scale = min(1.0, slowdown_max_speed / max(1e-6, math.hypot(vx, vy)))
             return (
                 vx * scale,
                 vy * scale,
                 wz,
-                'GEOFENCE_RETREAT (zone=%s, dist=%.2fm)' % (zone_now, dist_now),
+                'GEOFENCE_RETREAT (zone=%s, dist=%.1fm)' % (zone_now, _quantize_dist(dist_now)),
             )
         # Moving closer to or along the lethal water/keepout edge: block translation
         return (
             0.0,
             0.0,
             wz,
-            'GEOFENCE_HARD_STOP (zone=%s, dist=%.2fm)' % (zone_next, min(dist_now, dist_next)),
+            'GEOFENCE_HARD_STOP (zone=%s, dist=%.1fm)'
+            % (zone_next, _quantize_dist(min(dist_now, dist_next))),
         )
 
     # Case 3: Within warning margin (or wider coast margin when RTK/loc is degraded) -> slow down
@@ -138,7 +152,7 @@ def evaluate_geofence_cmd(
                 vx * scale,
                 vy * scale,
                 wz,
-                '%s (zone=%s, dist=%.2fm)' % (tag_prefix, zone_now, dist_now),
+                '%s (zone=%s, dist=%.1fm)' % (tag_prefix, zone_now, _quantize_dist(dist_now)),
             )
 
     return (vx, vy, wz, None)
@@ -230,6 +244,8 @@ if _ROS_AVAILABLE:
             self.full_blocked: bool = False
             self.nearest_front_dist: float = float('inf')
             self.last_status: str = ''
+            self._last_log_category: str = ''
+            self._last_log_time: float = 0.0
             self._smooth_vx: float = 0.0
             self._smooth_vy: float = 0.0
             self._smooth_wz: float = 0.0
@@ -352,10 +368,15 @@ if _ROS_AVAILABLE:
                 out = String()
                 out.data = text
                 self.status_pub.publish(out)
-                if text != 'OK':
-                    self.get_logger().warn('Safety filter state: %s' % text)
-                else:
-                    self.get_logger().info('Safety filter state: OK')
+                cat = text.split(' (', 1)[0]
+                now = self._now_sec()
+                if cat != self._last_log_category or (now - self._last_log_time) >= 1.5:
+                    self._last_log_category = cat
+                    self._last_log_time = now
+                    if text != 'OK':
+                        self.get_logger().warn('Safety filter state: %s' % text)
+                    else:
+                        self.get_logger().info('Safety filter state: OK')
 
         def _on_timer(self) -> None:
             now = self._now_sec()
@@ -472,14 +493,21 @@ if _ROS_AVAILABLE:
                     bypass_smooth = True
                     if vx < 0.0:
                         status_text = (
-                            'HARD_FULL_STOP_ALLOW_REVERSE (dist=%.2fm)' % self.nearest_front_dist
+                            'HARD_FULL_STOP_ALLOW_REVERSE (dist=%.1fm)'
+                            % _quantize_dist(self.nearest_front_dist)
                         )
                     else:
-                        status_text = 'HARD_FULL_STOP (dist=%.2fm)' % self.nearest_front_dist
+                        status_text = (
+                            'HARD_FULL_STOP (dist=%.1fm)'
+                            % _quantize_dist(self.nearest_front_dist)
+                        )
                 elif self.front_blocked and vx > 0.0:
                     vx = 0.0
                     bypass_smooth = True
-                    status_text = 'FRONT_STOP_ALLOW_TURN (dist=%.2fm)' % self.nearest_front_dist
+                    status_text = (
+                        'FRONT_STOP_ALLOW_TURN (dist=%.1fm)'
+                        % _quantize_dist(self.nearest_front_dist)
+                    )
                 elif (
                     status_text == 'OK'
                     and raw_vx < 0.0

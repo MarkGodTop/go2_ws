@@ -657,6 +657,7 @@ class NavTaskExecutor(Node):
                     max_leg_length_m=self.max_direct_goal_dist_m,
                     keepout_zones=self.keepout_zones,
                     keepout_margin_m=self.keepout_safety_margin_m,
+                    topo_graph=self.topo_graph,
                 )
                 if legs is None or not legs:
                     self._handle_patrol_leg_failure(
@@ -675,9 +676,10 @@ class NavTaskExecutor(Node):
                 self.route_legs = legs
                 self.route_leg_index = 0
                 self.route_handoff_in_flight = False
+                route_mode = str(legs[0].get('terrain', 'direct'))
                 self.get_logger().info(
-                    'Auto-segmented outdoor patrol leg %s -> %s (%.1fm -> %d sub-legs)'
-                    % (leg_task_id, wp_name, dist, len(legs))
+                    'Auto-segmented outdoor patrol leg %s -> %s (%.1fm -> %d sub-legs, mode=%s)'
+                    % (leg_task_id, wp_name, dist, len(legs), route_mode)
                 )
                 self._dispatch_current_route_leg()
                 return
@@ -891,6 +893,7 @@ class NavTaskExecutor(Node):
             max_leg_length_m=self.max_direct_goal_dist_m,
             keepout_zones=self.keepout_zones,
             keepout_margin_m=self.keepout_safety_margin_m,
+            topo_graph=self.topo_graph,
         )
         if legs is None or not legs:
             self.get_logger().warn(
@@ -913,9 +916,10 @@ class NavTaskExecutor(Node):
         self.route_legs = legs
         self.route_leg_index = 0
         self.route_handoff_in_flight = False
+        route_mode = str(legs[0].get('terrain', 'direct'))
         self.get_logger().info(
-            'Auto-segmented long outdoor goal %s -> %s (%.1fm -> %d legs)'
-            % (task_id, label, dist, len(legs))
+            'Auto-segmented long outdoor goal %s -> %s (%.1fm -> %d legs, mode=%s)'
+            % (task_id, label, dist, len(legs), route_mode)
         )
         self._dispatch_current_route_leg()
         return True

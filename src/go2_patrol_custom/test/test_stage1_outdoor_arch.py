@@ -509,6 +509,63 @@ class TestP0P1Um982AndSafetyFixes(unittest.TestCase):
             )
             prev_xy = (leg['x'], leg['y'])
 
+        # Direct split point near a recorded topo node (<= 4.0m) -> automatically snaps onto that topo node!
+        partial_topo = TopoGraph(
+            nodes=[{'id': 'R006', 'name': 'R006', 'x': -4.2, 'y': -6.2}],
+            edges=[],
+        )
+        snapped_legs, snap_reason = build_direct_segmented_legs(
+            start_xy=(-5.38, 5.64), target_xy=(-5.15, -18.52), target_yaw=3.14,
+            label='P2', max_leg_length_m=14.0, keepout_zones=[], keepout_margin_m=0.50,
+            topo_graph=partial_topo, topo_snap_radius_m=4.0,
+        )
+        self.assertEqual(snap_reason, 'OK')
+        assert snapped_legs is not None
+        self.assertEqual(len(snapped_legs), 2)
+        self.assertEqual(snapped_legs[0]['node_id'], 'R006')
+        self.assertAlmostEqual(snapped_legs[0]['x'], -4.2, places=3)
+        self.assertAlmostEqual(snapped_legs[0]['y'], -6.2, places=3)
+        self.assertEqual(snapped_legs[0]['terrain'], 'direct_topo_snap')
+
+        # Goal-level topo routing: north_gate across pond when a recorded road loops cleanly around the pond
+        road_topo = TopoGraph(
+            nodes=[
+                {'id': 'R001', 'name': 'R001', 'x': 20.0, 'y': -4.0},
+                {'id': 'R002', 'name': 'R002', 'x': -3.0, 'y': -4.0},
+                {'id': 'R003', 'name': 'R003', 'x': -3.0, 'y': 34.0},
+                {'id': 'R004', 'name': 'R004', 'x': 20.0, 'y': 34.0},
+            ],
+            edges=[
+                {'from': 'R001', 'to': 'R002', 'bidirectional': True},
+                {'from': 'R002', 'to': 'R003', 'bidirectional': True},
+                {'from': 'R003', 'to': 'R004', 'bidirectional': True},
+            ],
+        )
+        topo_legs, topo_reason = build_direct_segmented_legs(
+            start_xy=(20.0, -5.0), target_xy=(20.0, 35.0), target_yaw=0.0,
+            label='north_gate', max_leg_length_m=14.0, keepout_zones=pond, keepout_margin_m=0.50,
+            topo_graph=road_topo, topo_goal_snap_dist_m=6.0,
+        )
+        self.assertEqual(topo_reason, 'OK')
+        assert topo_legs is not None
+        self.assertEqual(topo_legs[0]['terrain'], 'topo_snapped')
+        self.assertTrue(any(leg['node_id'] == 'R002' for leg in topo_legs))
+        self.assertTrue(any(leg['node_id'] == 'R003' for leg in topo_legs))
+
+        # Verify quantized distance formatting (0.2m buckets) in geofence status
+        _, _, _, tag_q = evaluate_geofence_cmd(
+            robot_pose=(20.0, -0.73, math.pi / 2.0),
+            vx=0.70, vy=0.0, wz=0.0, keepout_zones=pond, lookahead_sec=0.20,
+        )
+        self.assertIn('dist=0.8m', str(tag_q))
+
+        # Verify 3_start_patrol.sh supports scene:=<name> isolated data directory
+        patrol_sh = os.path.join(os.path.dirname(os.path.dirname(PKG_ROOT)), 'scripts', '3_start_patrol.sh')
+        with open(patrol_sh, 'r', encoding='utf-8') as f:
+            sh_src = f.read()
+        self.assertIn('scene:=*)', sh_src)
+        self.assertIn('${GO2_WS_ROOT}/data/${SCENE_NAME}', sh_src)
+
         # Patrol P1 -> P2 (24.16m) exceeds 18m rolling-window half-width -> splits into 2 <=14m sub-legs
         p1_to_p2, p1_p2_reason = build_direct_segmented_legs(
             start_xy=(-5.38, 5.64), target_xy=(-5.15, -18.52), target_yaw=3.14,

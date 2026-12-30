@@ -573,6 +573,97 @@ def _find_keepout_bypass_polyline(
     return [pts[idx] for idx in path_indices]
 
 
+def _try_topo_route_polyline(
+    topo_graph: Optional[TopoGraph],
+    start_xy: Tuple[float, float],
+    target_xy: Tuple[float, float],
+    keepout_zones: Sequence[Dict[str, Any]],
+    keepout_margin_m: float,
+    direct_blocked: bool,
+    goal_snap_dist_m: float = 6.0,
+) -> Optional[List[Tuple[float, float, Optional[str]]]]:
+    """If both start & target lie near a recorded topo road network, return road polyline."""
+    if topo_graph is None or len(topo_graph.nodes) < 2:
+        return None
+    sx, sy = start_xy
+    tx, ty = target_xy
+    direct_dist = math.hypot(tx - sx, ty - sy)
+
+    snap_s = topo_graph.find_nearest_node(
+        sx, sy, max_dist_m=goal_snap_dist_m,
+        keepout_zones=keepout_zones, keepout_margin_m=keepout_margin_m,
+    )
+    snap_g = topo_graph.find_nearest_node(
+        tx, ty, max_dist_m=goal_snap_dist_m,
+        keepout_zones=keepout_zones, keepout_margin_m=keepout_margin_m,
+    )
+    if snap_s is None or snap_g is None:
+        return None
+    start_id, _ = snap_s
+    goal_id, _ = snap_g
+    if start_id == goal_id:
+        return None
+
+    sp = topo_graph.shortest_path(
+        start_id, goal_id, keepout_zones=keepout_zones, keepout_margin_m=keepout_margin_m
+    )
+    if sp is None:
+        return None
+    node_ids, _ = sp
+
+    # Trim redundant backward start hop if robot is already past node_ids[0] toward node_ids[1]
+    if len(node_ids) >= 2:
+        n0 = topo_graph.nodes[node_ids[0]]
+        n1 = topo_graph.nodes[node_ids[1]]
+        d_s_n1 = math.hypot(n1['x'] - sx, n1['y'] - sy)
+        d_n0_n1 = math.hypot(n1['x'] - n0['x'], n1['y'] - n0['y'])
+        if d_s_n1 <= d_n0_n1 + 0.3 and not (
+            keepout_zones
+            and segment_violates_keepout(sx, sy, n1['x'], n1['y'], keepout_zones, margin_m=keepout_margin_m)
+        ):
+            node_ids = node_ids[1:]
+
+    # Trim redundant overshoot at goal end if target lies before the final road node
+    if len(node_ids) >= 2:
+        np_prev = topo_graph.nodes[node_ids[-2]]
+        np_last = topo_graph.nodes[node_ids[-1]]
+        d_prev_t = math.hypot(tx - np_prev['x'], ty - np_prev['y'])
+        d_prev_last = math.hypot(np_last['x'] - np_prev['x'], np_last['y'] - np_prev['y'])
+        if d_prev_t <= d_prev_last + 0.3 and not (
+            keepout_zones
+            and segment_violates_keepout(np_prev['x'], np_prev['y'], tx, ty, keepout_zones, margin_m=keepout_margin_m)
+        ):
+            node_ids = node_ids[:-1]
+
+    if not node_ids:
+        return None
+
+    pts: List[Tuple[float, float, Optional[str]]] = [(sx, sy, None)]
+    for nid in node_ids:
+        n = topo_graph.nodes[nid]
+        if math.hypot(n['x'] - pts[-1][0], n['y'] - pts[-1][1]) >= 0.8:
+            pts.append((float(n['x']), float(n['y']), nid))
+    if math.hypot(tx - pts[-1][0], ty - pts[-1][1]) >= 0.4:
+        pts.append((tx, ty, None))
+    else:
+        pts[-1] = (tx, ty, pts[-1][2])
+
+    # Verify entry & exit connections are keepout-free and detour is sensible
+    total_len = 0.0
+    for i in range(len(pts) - 1):
+        ax, ay, _ = pts[i]
+        bx, by, _ = pts[i + 1]
+        if keepout_zones and segment_violates_keepout(
+            ax, ay, bx, by, keepout_zones, margin_m=keepout_margin_m
+        ):
+            return None
+        total_len += math.hypot(bx - ax, by - ay)
+
+    if not direct_blocked and total_len > max(direct_dist * 1.45 + 4.0, direct_dist + 12.0):
+        return None
+    return pts
+
+
 def build_direct_segmented_legs(
     start_xy: Tuple[float, float],
     target_xy: Tuple[float, float],
@@ -586,23 +677,49 @@ def build_direct_segmented_legs(
     allow_keepout_bypass: bool = True,
     max_bypass_extra_m: float = 12.0,
     max_detour_ratio: float = 1.65,
+    topo_graph: Optional[TopoGraph] = None,
+    topo_snap_radius_m: float = 4.0,
+    topo_goal_snap_dist_m: float = 6.0,
 ) -> Tuple[Optional[List[Dict[str, Any]]], str]:
     """Densify a long goal into <= max_leg_length_m rolling-window legs.
 
-    If the straight line crosses a small keepout island and `allow_keepout_bypass`
-    is True, automatically computes a compact keepout-free visibility-graph bypass
-    around the polygon corners; rejects large impassable detours (e.g. across a
-    40m pond) with `PATH_CROSSES_KEEPOUT`.
+    Routing priority:
+    1. If `topo_graph` has recorded roads connecting start & target (within `topo_goal_snap_dist_m`),
+       follow the recorded topological road network cleanly.
+    2. Otherwise use the direct line, or if blocked by a small keepout island, compute a compact
+       visibility-graph bypass around the polygon corners.
+    3. For any intermediate split point on a direct/bypass path, if a recorded topo node lies
+       within `topo_snap_radius_m` (default 4.0m) without violating keepout or rolling-window reach,
+       automatically snap that split point onto the topo node.
     """
     sx, sy = float(start_xy[0]), float(start_xy[1])
     tx, ty = float(target_xy[0]), float(target_xy[1])
+    max_seg = max(2.0, float(max_leg_length_m))
+    eff_speed = max(0.10, float(nominal_speed_mps))
 
-    polyline: List[Tuple[float, float]] = [(sx, sy), (tx, ty)]
+    direct_blocked = bool(
+        keepout_zones
+        and segment_violates_keepout(sx, sy, tx, ty, keepout_zones, margin_m=keepout_margin_m)
+    )
+
+    polyline_tagged: Optional[List[Tuple[float, float, Optional[str]]]] = None
     terrain_tag = 'direct'
 
-    if keepout_zones and segment_violates_keepout(
-        sx, sy, tx, ty, keepout_zones, margin_m=keepout_margin_m
-    ):
+    # 1. Prefer recorded topo road network if start & target both sit near recorded roads
+    topo_poly = _try_topo_route_polyline(
+        topo_graph=topo_graph,
+        start_xy=(sx, sy),
+        target_xy=(tx, ty),
+        keepout_zones=keepout_zones,
+        keepout_margin_m=keepout_margin_m,
+        direct_blocked=direct_blocked,
+        goal_snap_dist_m=topo_goal_snap_dist_m,
+    )
+    if topo_poly is not None:
+        polyline_tagged = topo_poly
+        terrain_tag = 'topo_snapped'
+    elif direct_blocked:
+        # 2. Compact visibility-graph bypass around small keepout islands
         bypass = (
             _find_keepout_bypass_polyline(
                 start_xy=(sx, sy),
@@ -617,42 +734,91 @@ def build_direct_segmented_legs(
         )
         if bypass is None:
             return (None, 'PATH_CROSSES_KEEPOUT')
-        polyline = bypass
+        polyline_tagged = [(px, py, None) for (px, py) in bypass]
         terrain_tag = 'direct_bypass'
+    else:
+        polyline_tagged = [(sx, sy, None), (tx, ty, None)]
 
-    max_seg = max(2.0, float(max_leg_length_m))
-    eff_speed = max(0.10, float(nominal_speed_mps))
-
-    raw_points: List[Tuple[float, float, float, float]] = []
-    for seg_idx in range(len(polyline) - 1):
-        ax, ay = polyline[seg_idx]
-        bx, by = polyline[seg_idx + 1]
+    # Expand polyline segments into <= max_seg waypoints
+    expanded: List[Tuple[float, float, Optional[str]]] = []
+    for seg_idx in range(len(polyline_tagged) - 1):
+        ax, ay, _ = polyline_tagged[seg_idx]
+        bx, by, b_nid = polyline_tagged[seg_idx + 1]
         seg_dist = math.hypot(bx - ax, by - ay)
-        if seg_dist < 1e-3 and seg_idx < len(polyline) - 2:
+        if seg_dist < 1e-3 and seg_idx < len(polyline_tagged) - 2:
             continue
         n_sub = max(1, int(math.ceil(seg_dist / max_seg)))
-        heading = math.atan2(by - ay, bx - ax) if seg_dist > 1e-3 else float(target_yaw)
-        sub_dist = seg_dist / float(n_sub)
         for sub_i in range(1, n_sub + 1):
             t = sub_i / float(n_sub)
             lx = ax + t * (bx - ax)
             ly = ay + t * (by - ay)
-            raw_points.append((lx, ly, heading, sub_dist))
+            nid_here = b_nid if sub_i == n_sub else None
+            expanded.append((lx, ly, nid_here))
 
-    if not raw_points:
-        raw_points.append((tx, ty, float(target_yaw), 0.0))
+    if not expanded:
+        expanded.append((tx, ty, None))
 
-    total_legs = len(raw_points)
+    # 3. Snap intermediate split points onto nearby recorded topo nodes within topo_snap_radius_m
+    snap_r = max(0.0, float(topo_snap_radius_m))
+    if topo_graph is not None and topo_graph.nodes and snap_r > 0.0 and len(expanded) >= 2:
+        prev_x, prev_y = sx, sy
+        for i in range(len(expanded) - 1):
+            lx, ly, existing_nid = expanded[i]
+            nxt_x, nxt_y, _ = expanded[i + 1]
+            if existing_nid is None:
+                snap = topo_graph.find_nearest_node(
+                    lx,
+                    ly,
+                    max_dist_m=snap_r,
+                    keepout_zones=keepout_zones,
+                    keepout_margin_m=keepout_margin_m,
+                )
+                if snap is not None:
+                    nid_cand, _ = snap
+                    nc = topo_graph.nodes[nid_cand]
+                    nx, ny = float(nc['x']), float(nc['y'])
+                    d_in = math.hypot(nx - prev_x, ny - prev_y)
+                    d_out = math.hypot(nxt_x - nx, nxt_y - ny)
+                    if (
+                        0.8 <= d_in <= max_seg
+                        and 0.8 <= d_out <= max_seg
+                        and not (
+                            keepout_zones
+                            and (
+                                segment_violates_keepout(
+                                    prev_x, prev_y, nx, ny, keepout_zones, margin_m=keepout_margin_m
+                                )
+                                or segment_violates_keepout(
+                                    nx, ny, nxt_x, nxt_y, keepout_zones, margin_m=keepout_margin_m
+                                )
+                            )
+                        )
+                    ):
+                        expanded[i] = (nx, ny, nid_cand)
+                        if terrain_tag == 'direct':
+                            terrain_tag = 'direct_topo_snap'
+                        lx, ly = nx, ny
+            prev_x, prev_y = lx, ly
+
+    total_legs = len(expanded)
     legs: List[Dict[str, Any]] = []
-    for idx, (lx, ly, heading, sub_dist) in enumerate(raw_points, start=1):
+    prev_x, prev_y = sx, sy
+    for idx, (lx, ly, snapped_nid) in enumerate(expanded, start=1):
         is_final = idx == total_legs
+        sub_dist = math.hypot(lx - prev_x, ly - prev_y)
+        heading = math.atan2(ly - prev_y, lx - prev_x) if sub_dist > 1e-3 else float(target_yaw)
         lyaw = float(target_yaw) if is_final else heading
         timeout = max(float(min_leg_timeout_sec), sub_dist / eff_speed + 25.0)
-        leg_label = label if is_final else ('%s#%d/%d' % (label, idx, total_legs))
+        if is_final:
+            leg_label = label
+        elif snapped_nid:
+            leg_label = '%s@%s(%d/%d)' % (label, snapped_nid, idx, total_legs)
+        else:
+            leg_label = '%s#%d/%d' % (label, idx, total_legs)
         legs.append(
             {
                 'label': leg_label,
-                'node_id': label,
+                'node_id': snapped_nid if snapped_nid else label,
                 'x': round(lx, 4),
                 'y': round(ly, 4),
                 'yaw': round(lyaw, 4),
@@ -662,4 +828,5 @@ def build_direct_segmented_legs(
                 'terrain': terrain_tag,
             }
         )
+        prev_x, prev_y = lx, ly
     return (legs, 'OK')

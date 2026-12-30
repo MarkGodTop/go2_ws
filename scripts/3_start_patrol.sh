@@ -2,21 +2,21 @@
 # Unified headless launcher for Go2 EDU Navigation Stack (Indoor Static Map & Outdoor Rolling Window).
 #
 # Usage:
-#   # Indoor static map mode (default, backwards-compatible):
-#   ./scripts/3_start_patrol.sh [map_yaml_path] [extra ros2 launch args...]
+#   # Indoor static map mode (default, backwards-compatible; optional scene:=<name> -> data/<scene>/):
+#   ./scripts/3_start_patrol.sh [map_yaml_path] [scene:=indoor_lab] [extra ros2 launch args...]
 #   ./scripts/3_start_patrol.sh maps/patrol_map.yaml set_initial_pose:=true initial_pose_x:=0.0 initial_pose_y:=0.0 initial_pose_yaw:=0.0
 #
 #   # Outdoor / large-park rolling-window mode (map-free, 3D ground seg + topo router + geofence):
-#   #   Single-antenna UM982 + 4G/CORS (fixed site datum):
-#   ./scripts/3_start_patrol.sh outdoor rtk_ekf rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700 rtk_datum_yaw:=0.0
+#   #   Single-antenna UM982 + 4G/CORS (fixed site datum + isolated scene data dir):
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf scene:=yanhuachi rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700 rtk_datum_yaw:=0.0
 #   #   Ad-hoc airfield test (auto-datum at first RTK_FIXED):
-#   ./scripts/3_start_patrol.sh outdoor rtk_ekf rtk_wait_for_datum:=false
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf scene:=airfield rtk_wait_for_datum:=false
 #   #   Future dual-antenna UM982 upgrade (adds GPTHS heading):
-#   ./scripts/3_start_patrol.sh outdoor rtk_ekf use_dual_antenna_heading:=true rtk_heading_offset_deg:=0.0 rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700
+#   ./scripts/3_start_patrol.sh outdoor rtk_ekf scene:=yanhuachi use_dual_antenna_heading:=true rtk_heading_offset_deg:=0.0 rtk_datum_lat:=30.6300 rtk_datum_lon:=103.6700
 #   #   Indoor small-area test with L2 + voxel_localizer:
 #   ./scripts/3_start_patrol.sh outdoor voxel map:=/home/unitree/go2_ws/maps/patrol_map.yaml
 #   #   Stage 2 Mid-360 + FAST-LIO2 + RTK:
-#   ./scripts/3_start_patrol.sh outdoor lio_rtk input_cloud_topic:=/livox/lidar aux_cloud_topic:=/utlidar/cloud_deskewed ground_max_clouds:=1 livox_extrinsic_xyz:="0.20 0.0 0.15"
+#   ./scripts/3_start_patrol.sh outdoor lio_rtk scene:=yanhuachi input_cloud_topic:=/livox/lidar aux_cloud_topic:=/utlidar/cloud_deskewed ground_max_clouds:=1 livox_extrinsic_xyz:="0.20 0.0 0.15"
 #
 #   # Stop running navigation stack:
 #   ./scripts/3_start_patrol.sh stop
@@ -99,6 +99,7 @@ source "${SCRIPT_DIR}/env_foxy_cyclonedds.sh"
 
 LOG_DIR="${GO2_WS_ROOT}/logs"
 DATA_DIR="${GO2_WS_ROOT}/data"
+SCENE_NAME="default"
 PID_FILE="${LOG_DIR}/patrol.pid"
 MODE_FILE="${LOG_DIR}/patrol.mode"
 mkdir -p "${LOG_DIR}" "${DATA_DIR}"
@@ -107,6 +108,32 @@ if [ -f "${PID_FILE}" ] && kill -0 "$(cat "${PID_FILE}")" 2>/dev/null; then
   echo "[ERROR] Navigation pipeline already running (PID $(cat "${PID_FILE}")). Run ./scripts/3_start_patrol.sh stop or ./scripts/stop_all.sh first." >&2
   exit 1
 fi
+
+# Extract optional scene:=<name> (maps to data/<name>/) or explicit data_dir:=<path>
+# so each venue (indoor, airfield, yanhuachi park) keeps isolated waypoints/keepout/topo_graph.
+FILTERED_ARGS=()
+for arg in "$@"; do
+  case "${arg}" in
+    scene:=*)
+      SCENE_VAL="${arg#scene:=}"
+      if [[ ! "${SCENE_VAL}" =~ ^[A-Za-z0-9_-]{1,64}$ ]]; then
+        echo "[ERROR] Invalid scene name '${SCENE_VAL}' (use only A-Z, a-z, 0-9, _, -)." >&2
+        exit 1
+      fi
+      SCENE_NAME="${SCENE_VAL}"
+      DATA_DIR="${GO2_WS_ROOT}/data/${SCENE_NAME}"
+      ;;
+    data_dir:=*)
+      DATA_DIR="${arg#data_dir:=}"
+      SCENE_NAME="custom"
+      ;;
+    *)
+      FILTERED_ARGS+=("${arg}")
+      ;;
+  esac
+done
+set -- "${FILTERED_ARGS[@]}"
+mkdir -p "${DATA_DIR}"
 
 TS="$(date +%Y%m%d_%H%M%S)"
 
@@ -130,7 +157,7 @@ if [ "${1:-}" = "outdoor" ]; then
 
   echo "[OK] Outdoor Rolling-Window Nav2 + GroundSeg + TopoRouter + Geofence started (PID: ${PID})"
   echo "     Profile:  outdoor_rolling (loc=${LOC_MODE})"
-  echo "     Data dir: ${DATA_DIR}"
+  echo "     Scene:    ${SCENE_NAME} -> ${DATA_DIR}"
   echo "     Log:      ${LOG_FILE}"
   echo "     Tail log: tail -f ${LOG_FILE}"
   echo "     Start road teach-record: ros2 topic pub --once /topo/cmd std_msgs/msg/String '{\"data\": \"{\\\"req_id\\\":\\\"t1\\\",\\\"op\\\":\\\"record_start\\\",\\\"prefix\\\":\\\"R\\\",\\\"spacing_m\\\":10.0}\"}'"
@@ -173,8 +200,8 @@ echo "patrol" >"${MODE_FILE}"
 
 echo "[OK] Indoor Localization + Nav2 + MapAssets + Task Executor started (PID: ${PID})"
 echo "     Profile:  indoor_static"
+echo "     Scene:    ${SCENE_NAME} -> ${DATA_DIR}"
 echo "     Map:      ${MAP_PATH}"
-echo "     Data dir: ${DATA_DIR}"
 echo "     Log:      ${LOG_FILE}"
 echo "     Tail log: tail -f ${LOG_FILE}"
 echo "     Monitor task status: ros2 topic echo /nav/task_status"
